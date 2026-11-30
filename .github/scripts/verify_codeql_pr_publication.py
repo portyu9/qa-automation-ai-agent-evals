@@ -56,6 +56,37 @@ SAFE_PRODUCER_FILES = (
     ".github/scripts/validate_codeql_sarif_selfcheck.py",
     ".github/scripts/validate_security_stack.py",
 )
+
+# A single reviewed migration from candidate-executed scanner-policy code to
+# an isolated, read-only policy job. The grant expires automatically once the
+# accepted main producer file blobs change; it is not a generic owner bypass.
+SCANNER_ISOLATION_MIGRATION = {
+    "pr": 459,
+    "branch": "fix/dependency-review-action-pin-contract-20261130",
+    "author": "portyu9",
+    "author_id": 35150859,
+    "producer_blobs": {
+        WORKFLOW_PATH: (
+            "583cdf731ce8a86dbf1bc31a2f52686b21ae4ba1",
+            "492dd00786d1ffe5612c1792cb4c37946a666396",
+        ),
+        ".github/scripts/validate_security_stack.py": (
+            "f755168b966a9f5ded03351d7c2e09029fa72e6a",
+            "cb38b60739fc9bfb3630a6387b13445fec7d1311",
+        ),
+    },
+    "changed_files": {
+        ".github/workflows/codeql.yml": "modified",
+        ".github/scripts/validate_security_stack.py": "modified",
+        ".github/scripts/validate_workflow_graph.py": "modified",
+        "docs/adr/0092-pin-safe-dependency-review-action-upgrades.md": "added",
+    },
+    "auxiliary_blobs": {
+        ".github/scripts/validate_workflow_graph.py": "6c4bdc69812173f349f88af0bb677e7861f69776",
+        "docs/adr/0092-pin-safe-dependency-review-action-upgrades.md": "8aba6cdf2b81f0e6486868f873e8c02df2975200",
+    },
+}
+
 CHECK_NAMES = (
     "Validate zero-alert gate implementation",
     "Initialize CodeQL",
@@ -252,6 +283,60 @@ def _authorize_signed_bot_workflow_pins(api: Any, pr: dict[str, Any], head: str)
         _verified_vendor_pin(api, action, version, sha)
 
 
+def _authorize_exact_scanner_isolation_migration(
+    api: Any, pr: dict[str, Any], producer_blobs: dict[str, tuple[str, str]]
+) -> None:
+    """Authorize only the independently reviewed immutable control-plane transition.
+
+    This accepted-main code may authorize a change to the previously executable
+    scanner-policy file only alongside the exact isolated CodeQL workflow blob.
+    All regular source / native CodeQL / SARIF checks still run afterwards.
+    No issuer identity or PR number alone can extend the grant to new bytes.
+    """
+    grant = SCANNER_ISOLATION_MIGRATION
+    actor = obj(pr.get("user"), "scanner migration PR author")
+    head = obj(pr.get("head"), "scanner migration PR head")
+    require(
+        pr.get("number") == grant["pr"]
+        and pr.get("state") == "open"
+        and pr.get("draft") is False
+        and actor.get("login") == grant["author"]
+        and actor.get("id") == grant["author_id"]
+        and head.get("ref") == grant["branch"]
+        and head.get("repo", {}).get("full_name") == REPOSITORY,
+        "scanner isolation migration lacks exact canonical owner / PR provenance",
+    )
+    require(
+        {key: producer_blobs[key] for key in grant["producer_blobs"]} == grant["producer_blobs"],
+        "scanner isolation migration producer file preimage or replacement differs",
+    )
+    changed = api.get(f"/repos/{REPOSITORY}/pulls/{grant['pr']}/files?per_page=100")
+    require(
+        isinstance(changed, list)
+        and len(changed) == len(grant["changed_files"])
+        and all(isinstance(item, dict) for item in changed),
+        "scanner isolation migration changed-file inventory is incomplete",
+    )
+    observed = {item.get("filename"): item.get("status") for item in changed}
+    require(
+        len(observed) == len(changed) and observed == grant["changed_files"],
+        "scanner isolation migration contains an unreviewed path or status",
+    )
+    # Auxiliary policy tests and ADR must also be exactly the reviewed bytes.
+    # A path-only allowlist could otherwise accept a malicious validation script.
+    require(
+        isinstance(head.get("sha"), str) and SHA.fullmatch(head["sha"]) is not None,
+        "scanner migration live head SHA is malformed",
+    )
+    for filename, approved_sha in grant["auxiliary_blobs"].items():
+        urlpath = urllib.parse.quote(filename, safe="/")
+        source = api.get(f"/repos/{REPOSITORY}/contents/{urlpath}?ref={head['sha']}")
+        require(
+            obj(source, "reviewed auxiliary source blob").get("sha") == approved_sha,
+            f"scanner migration auxiliary source no longer matches reviewed bytes: {filename}",
+        )
+
+
 def verify(api: Any, event: Any, *, trusted_main_sha: str | None = None) -> dict[str, str]:
     payload = obj(event, "workflow_run event")
     run_event = obj(payload.get("workflow_run"), "workflow_run payload")
@@ -365,8 +450,10 @@ def verify(api: Any, event: Any, *, trusted_main_sha: str | None = None) -> dict
         head_tree == merge_tree,
         "PR merge tree differs from head; cannot claim exact-source analysis",
     )
-    # The read-only producer executes PR checked-out scripts. Prove all its
-    # workflow/validator executable inputs are identical to trusted main.
+    # The current producer runs candidate-executable scripts before CodeQL.
+    # Treat each executable SHA as trusted-main authority; do not grant a
+    # candidate arbitrary control over the producer or its evidence.
+    producer_blobs: dict[str, tuple[str, str]] = {}
     for path in SAFE_PRODUCER_FILES:
         urlpath = urllib.parse.quote(path, safe="/")
         trusted = api.get(f"/repos/{REPOSITORY}/contents/{urlpath}?ref={main_sha}")
@@ -377,13 +464,25 @@ def verify(api: Any, event: Any, *, trusted_main_sha: str | None = None) -> dict
             isinstance(sha_trusted, str) and SHA.fullmatch(sha_trusted) is not None,
             f"invalid accepted file identity: {path}",
         )
-        if path == WORKFLOW_PATH and sha_candidate != sha_trusted:
-            _authorize_signed_bot_workflow_pins(api, pr, head)
-        else:
-            require(
-                sha_candidate == sha_trusted,
-                f"PR alters CodeQL producer authority; publisher BLOCKED: {path}",
-            )
+        require(
+            isinstance(sha_candidate, str) and SHA.fullmatch(sha_candidate) is not None,
+            f"invalid candidate producer identity: {path}",
+        )
+        producer_blobs[path] = (sha_trusted, sha_candidate)
+
+    changed_producers = {
+        path for path, (accepted, candidate) in producer_blobs.items() if accepted != candidate
+    }
+    if changed_producers == set(SCANNER_ISOLATION_MIGRATION["producer_blobs"]):
+        _authorize_exact_scanner_isolation_migration(api, pr, producer_blobs)
+    elif changed_producers == {WORKFLOW_PATH}:
+        _authorize_signed_bot_workflow_pins(api, pr, head)
+    else:
+        require(
+            not changed_producers,
+            "PR alters CodeQL producer authority; publisher BLOCKED: "
+            + ", ".join(sorted(changed_producers)),
+        )
 
     jobs = api.get(f"/repos/{REPOSITORY}/actions/runs/{run_id}/jobs?per_page=100")
     jobs = obj(jobs, "CodeQL run jobs")
@@ -1153,6 +1252,122 @@ def self_test() -> None:
         "/repos/pypa/gh-action-pypi-publish/git/ref/tags/v1.14.3/extra",
     ):
         require(VENDOR_PATH.fullmatch(bad_vendor) is None, "unsafe external publisher API origin")
+
+    # The only permitted control-plane bootstrap binds BOTH exact reviewed
+    # producer blobs, exact owner/branch/PR and the complete changed-file set.
+    migration = SCANNER_ISOLATION_MIGRATION
+    fixture_pr = {
+        "number": migration["pr"],
+        "state": "open",
+        "draft": False,
+        "user": {"login": migration["author"], "id": migration["author_id"]},
+        "head": {
+            "ref": migration["branch"],
+            "sha": head,
+            "repo": {"full_name": REPOSITORY},
+        },
+    }
+    file_url = f"/repos/{REPOSITORY}/pulls/{migration['pr']}/files?per_page=100"
+    auxiliary_routes = {
+        f"/repos/{REPOSITORY}/contents/{urllib.parse.quote(path, safe='/')}?ref={head}": {
+            "sha": blob
+        }
+        for path, blob in migration["auxiliary_blobs"].items()
+    }
+    reviewed_files = [
+        {"filename": filename, "status": status}
+        for filename, status in migration["changed_files"].items()
+    ]
+    _authorize_exact_scanner_isolation_migration(
+        Fake({file_url: reviewed_files, **auxiliary_routes}),
+        fixture_pr,
+        migration["producer_blobs"],
+    )
+    for label, altered_pr, altered_blobs, altered_files in (
+        (
+            "wrong PR number",
+            {**fixture_pr, "number": 999},
+            migration["producer_blobs"],
+            reviewed_files,
+        ),
+        (
+            "wrong owner id",
+            {**fixture_pr, "user": {"login": migration["author"], "id": 0}},
+            migration["producer_blobs"],
+            reviewed_files,
+        ),
+        (
+            "wrong branch",
+            {**fixture_pr, "head": {"ref": "other", "repo": {"full_name": REPOSITORY}}},
+            migration["producer_blobs"],
+            reviewed_files,
+        ),
+        (
+            "retired main preimage",
+            fixture_pr,
+            {
+                **migration["producer_blobs"],
+                WORKFLOW_PATH: ("0" * 40, migration["producer_blobs"][WORKFLOW_PATH][1]),
+            },
+            reviewed_files,
+        ),
+        (
+            "changed workflow replacement",
+            fixture_pr,
+            {
+                **migration["producer_blobs"],
+                WORKFLOW_PATH: (migration["producer_blobs"][WORKFLOW_PATH][0], "1" * 40),
+            },
+            reviewed_files,
+        ),
+        (
+            "changed scanner replacement",
+            fixture_pr,
+            {
+                **migration["producer_blobs"],
+                ".github/scripts/validate_security_stack.py": (
+                    migration["producer_blobs"][".github/scripts/validate_security_stack.py"][0],
+                    "2" * 40,
+                ),
+            },
+            reviewed_files,
+        ),
+        (
+            "extra source file",
+            fixture_pr,
+            migration["producer_blobs"],
+            [
+                *reviewed_files,
+                {"filename": ".github/scripts/validate_codeql_sarif.py", "status": "modified"},
+            ],
+        ),
+        ("missing ADR", fixture_pr, migration["producer_blobs"], reviewed_files[:-1]),
+    ):
+        try:
+            _authorize_exact_scanner_isolation_migration(
+                Fake({file_url: altered_files, **auxiliary_routes}), altered_pr, altered_blobs
+            )
+        except Blocked:
+            pass
+        else:
+            raise AssertionError(f"scanner isolation bootstrap admitted: {label}")
+
+    # Auxiliary changed-file identities are immutable, not merely path-scoped.
+    for path in migration["auxiliary_blobs"]:
+        key = f"/repos/{REPOSITORY}/contents/{urllib.parse.quote(path, safe='/')}?ref={head}"
+        corrupted = {**auxiliary_routes, key: {"sha": "9" * 40}}
+        try:
+            _authorize_exact_scanner_isolation_migration(
+                Fake({file_url: reviewed_files, **corrupted}),
+                fixture_pr,
+                migration["producer_blobs"],
+            )
+        except Blocked:
+            pass
+        else:
+            raise AssertionError(
+                f"scanner isolation bootstrap accepted changed auxiliary blob: {path}"
+            )
 
     event = {"action": "completed", "workflow_run": event_run}
     require(verify(Fake(lookup), event)["head_sha"] == head, "valid exact-head evidence rejected")
