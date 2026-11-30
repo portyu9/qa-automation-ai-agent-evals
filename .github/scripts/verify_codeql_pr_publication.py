@@ -279,7 +279,6 @@ def _authorize_signed_bot_workflow_pins(api: Any, pr: dict[str, Any], head: str)
         _verified_vendor_pin(api, action, version, sha)
 
 
-
 def _authorize_exact_scanner_isolation_migration(
     api: Any, pr: dict[str, Any], producer_blobs: dict[str, tuple[str, str]]
 ) -> None:
@@ -304,8 +303,7 @@ def _authorize_exact_scanner_isolation_migration(
         "scanner isolation migration lacks exact canonical owner / PR provenance",
     )
     require(
-        {key: producer_blobs[key] for key in grant["producer_blobs"]}
-        == grant["producer_blobs"],
+        {key: producer_blobs[key] for key in grant["producer_blobs"]} == grant["producer_blobs"],
         "scanner isolation migration producer file preimage or replacement differs",
     )
     changed = api.get(f"/repos/{REPOSITORY}/pulls/{grant['pr']}/files?per_page=100")
@@ -1257,13 +1255,63 @@ def self_test() -> None:
         Fake({file_url: reviewed_files}), fixture_pr, migration["producer_blobs"]
     )
     for label, altered_pr, altered_blobs, altered_files in (
-        ("wrong PR number", {**fixture_pr, "number": 999}, migration["producer_blobs"], reviewed_files),
-        ("wrong owner id", {**fixture_pr, "user": {"login": migration["author"], "id": 0}}, migration["producer_blobs"], reviewed_files),
-        ("wrong branch", {**fixture_pr, "head": {"ref": "other", "repo": {"full_name": REPOSITORY}}}, migration["producer_blobs"], reviewed_files),
-        ("retired main preimage", fixture_pr, {**migration["producer_blobs"], WORKFLOW_PATH: ("0" * 40, migration["producer_blobs"][WORKFLOW_PATH][1])}, reviewed_files),
-        ("changed workflow replacement", fixture_pr, {**migration["producer_blobs"], WORKFLOW_PATH: (migration["producer_blobs"][WORKFLOW_PATH][0], "1" * 40)}, reviewed_files),
-        ("changed scanner replacement", fixture_pr, {**migration["producer_blobs"], ".github/scripts/validate_security_stack.py": (migration["producer_blobs"][".github/scripts/validate_security_stack.py"][0], "2" * 40)}, reviewed_files),
-        ("extra source file", fixture_pr, migration["producer_blobs"], [*reviewed_files, {"filename": ".github/scripts/validate_codeql_sarif.py", "status": "modified"}]),
+        (
+            "wrong PR number",
+            {**fixture_pr, "number": 999},
+            migration["producer_blobs"],
+            reviewed_files,
+        ),
+        (
+            "wrong owner id",
+            {**fixture_pr, "user": {"login": migration["author"], "id": 0}},
+            migration["producer_blobs"],
+            reviewed_files,
+        ),
+        (
+            "wrong branch",
+            {**fixture_pr, "head": {"ref": "other", "repo": {"full_name": REPOSITORY}}},
+            migration["producer_blobs"],
+            reviewed_files,
+        ),
+        (
+            "retired main preimage",
+            fixture_pr,
+            {
+                **migration["producer_blobs"],
+                WORKFLOW_PATH: ("0" * 40, migration["producer_blobs"][WORKFLOW_PATH][1]),
+            },
+            reviewed_files,
+        ),
+        (
+            "changed workflow replacement",
+            fixture_pr,
+            {
+                **migration["producer_blobs"],
+                WORKFLOW_PATH: (migration["producer_blobs"][WORKFLOW_PATH][0], "1" * 40),
+            },
+            reviewed_files,
+        ),
+        (
+            "changed scanner replacement",
+            fixture_pr,
+            {
+                **migration["producer_blobs"],
+                ".github/scripts/validate_security_stack.py": (
+                    migration["producer_blobs"][".github/scripts/validate_security_stack.py"][0],
+                    "2" * 40,
+                ),
+            },
+            reviewed_files,
+        ),
+        (
+            "extra source file",
+            fixture_pr,
+            migration["producer_blobs"],
+            [
+                *reviewed_files,
+                {"filename": ".github/scripts/validate_codeql_sarif.py", "status": "modified"},
+            ],
+        ),
         ("missing ADR", fixture_pr, migration["producer_blobs"], reviewed_files[:-1]),
     ):
         try:
