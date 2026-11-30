@@ -294,13 +294,40 @@ def _validate_codeql_fork_contract(workflow: dict[str, Any], *, path: Path) -> N
     ):
         raise WorkflowPolicyError(f"{path}: fork CodeQL must use unprivileged pull_request")
     jobs = workflow.get("jobs")
-    if not isinstance(jobs, dict) or set(jobs) != {"codeql", "codeql-upload"}:
+    if not isinstance(jobs, dict) or set(jobs) != {"scanner-policy", "codeql", "codeql-upload"}:
         raise WorkflowPolicyError(
             f"{path}: expected separate read-only CodeQL and main publisher jobs"
         )
+    # Candidate-controlled scanner-inventory scripts run in a separate
+    # unprivileged workspace and must veto the producer before it starts.
+    # No candidate Python may execute in the CodeQL producer workspace
+    # except the separately hash-protected zero-alert gate and self-check.
+    policy = jobs["scanner-policy"]
+    if not isinstance(policy, dict) or "if" in policy or "needs" in policy:
+        raise WorkflowPolicyError(f"{path}: scanner-policy job must always run")
+    if policy.get("permissions") != {"contents": "read"} or policy.get("runs-on") != "ubuntu-24.04":
+        raise WorkflowPolicyError(f"{path}: candidate scanner policy must be read-only")
+    policy_steps = policy.get("steps")
+    if not isinstance(policy_steps, list) or len(policy_steps) != 2:
+        raise WorkflowPolicyError(f"{path}: scanner-policy job inventory drift")
+    checkout, scanner = policy_steps
+    if (
+        not isinstance(checkout, dict)
+        or checkout.get("name") != "Checkout candidate scanner policy without credentials"
+        or checkout.get("uses") != "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+        or checkout.get("with") != {"persist-credentials": False}
+        or not isinstance(scanner, dict)
+        or scanner.get("name") != "Validate scanner coverage in isolated read-only job"
+        or scanner.get("run") != "python3 .github/scripts/validate_security_stack.py"
+        or "if" in scanner
+    ):
+        raise WorkflowPolicyError(f"{path}: scanner policy isolation or veto drift")
+
     job = jobs["codeql"]
     if not isinstance(job, dict) or "if" in job:
         raise WorkflowPolicyError(f"{path}: CodeQL job must never skip external fork PRs")
+    if job.get("needs") != "scanner-policy":
+        raise WorkflowPolicyError(f"{path}: CodeQL must depend on isolated scanner veto")
     if job.get("permissions") != {
         "actions": "read",
         "contents": "read",
@@ -329,6 +356,12 @@ def _validate_codeql_fork_contract(workflow: dict[str, Any], *, path: Path) -> N
         raise WorkflowPolicyError(f"{path}: CodeQL analysis step inventory drift")
     if named["Checkout exact analysis subject"].get("with") != {"persist-credentials": False}:
         raise WorkflowPolicyError(f"{path}: untrusted CodeQL checkout must not persist token")
+    guard_steps = str(named["Validate zero-alert gate implementation"].get("run", "")).splitlines()
+    if guard_steps != [
+        "python3 -m py_compile .github/scripts/validate_codeql_sarif.py .github/scripts/validate_codeql_sarif_selfcheck.py",
+        "python3 .github/scripts/validate_codeql_sarif_selfcheck.py",
+    ]:
+        raise WorkflowPolicyError(f"{path}: producer executes untrusted scanner inventory code")
     if named["Analyze"].get("with", {}).get("upload") != "never":
         raise WorkflowPolicyError(f"{path}: untrusted CodeQL analysis must never upload SARIF")
     if named["Analyze"].get("id") != "analyze-source":
@@ -835,6 +868,26 @@ jobs:
         candidate_codeql.write_text(source_codeql, encoding="utf-8")
         validate_workflow(candidate_codeql)
         changes = (
+            (
+                "  scanner-policy:\n",
+                "  scanner-policy:\n    if: github.event_name != 'pull_request'\n",
+            ),
+            (
+                "    needs: scanner-policy\n",
+                "    needs: bogus-job\n",
+            ),
+            (
+                "      - name: Validate scanner coverage in isolated read-only job\n",
+                "      - name: Validate scanner coverage in isolated read-only job\n        if: false\n",
+            ),
+            (
+                "        run: python3 .github/scripts/validate_security_stack.py\n",
+                "        run: echo pretend-scanner-veto\n",
+            ),
+            (
+                "          python3 .github/scripts/validate_codeql_sarif_selfcheck.py\n",
+                "          python3 .github/scripts/validate_codeql_sarif_selfcheck.py\n          python3 .github/scripts/validate_security_stack.py\n",
+            ),
             (
                 "    permissions:\n      actions: read",
                 "    if: github.event_name != 'pull_request'\n    permissions:\n      actions: read",
