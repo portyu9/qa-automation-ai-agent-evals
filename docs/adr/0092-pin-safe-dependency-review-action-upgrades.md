@@ -22,6 +22,16 @@ A native Dependabot action update can pass static scanner-inventory validation w
 
 The trust boundary remains the immutable pinned action, the verified publisher, fail-closed scanner options, and independently enforced Dependabot provenance. Scanner integrity tests are run by the existing repository policy and security workflows. The release/commit provenance and workflow-diff gates continue to determine whether automation can promote a bot PR. Historical failures remain visible and are not relabeled as passes.
 
+### CodeQL producer isolation and protected migration
+
+The read-only CodeQL workflow previously executed `validate_security_stack.py` from the candidate branch in the same mutable workspace as CodeQL itself. Even though the scanner inventory is not the SARIF gate, arbitrary candidate Python execution before CodeQL analysis could interfere with the producer. Therefore, the accepted-main trusted publisher correctly blocked any change to that script; the block was a genuine security boundary, not a harmless false positive.
+
+The workflow now executes the candidate scanner-inventory check in a separate read-only `scanner-policy` job. The `CodeQL` job depends on successful completion of that policy job, checks out the exact subject into a fresh isolated runner, executes only the unchanged `validate_codeql_sarif.py` and its mandatory self-check, performs native CodeQL analysis, enforces zero alerts, and retains the authentic evidence artifact. A malicious policy script cannot mutate the subsequent CodeQL producer's filesystem or credentials. The trusted publisher retains unaltered workflow, zero-alert gate, signature/subject, and original SARIF validation requirements.
+
+The transition requires a one-time, exact-blob, owner-bound migration grant in trusted-main publisher verification. Only the exact reviewed workflow and scanner script blobs and the exact PR change inventory are eligible. After the merged workflow establishes process separation, a separate qualified change may remove the scanner-inventory script from the publisher's producer-executable input list. No permanent general exception may be introduced before the isolation is verified.
+
+**Non-claims:** Scanner-inventory policy can never, by itself, prove that all future security configurations are safe. The new isolation does not authorize unchecked workflow changes, lower CodeQL severity, create a synthetic native check, or give PR code a privileged upload token.
+
 ## Non-claims
 
 - A syntactically valid 40-character SHA is not independently authenticated provenance.
