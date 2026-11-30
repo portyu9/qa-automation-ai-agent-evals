@@ -78,6 +78,7 @@ SCANNER_ISOLATION_MIGRATION = {
     "changed_files": {
         ".github/workflows/codeql.yml": "modified",
         ".github/scripts/validate_security_stack.py": "modified",
+        ".github/scripts/validate_workflow_graph.py": "modified",
         "docs/adr/0092-pin-safe-dependency-review-action-upgrades.md": "added",
     },
 }
