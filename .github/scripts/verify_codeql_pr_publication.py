@@ -1279,7 +1279,9 @@ def self_test() -> None:
         for filename, status in migration["changed_files"].items()
     ]
     _authorize_exact_scanner_isolation_migration(
-        Fake({file_url: reviewed_files, **auxiliary_routes}), fixture_pr, migration["producer_blobs"]
+        Fake({file_url: reviewed_files, **auxiliary_routes}),
+        fixture_pr,
+        migration["producer_blobs"],
     )
     for label, altered_pr, altered_blobs, altered_files in (
         (
@@ -1363,7 +1365,9 @@ def self_test() -> None:
         except Blocked:
             pass
         else:
-            raise AssertionError(f"scanner isolation bootstrap accepted changed auxiliary blob: {path}")
+            raise AssertionError(
+                f"scanner isolation bootstrap accepted changed auxiliary blob: {path}"
+            )
 
     event = {"action": "completed", "workflow_run": event_run}
     require(verify(Fake(lookup), event)["head_sha"] == head, "valid exact-head evidence rejected")
