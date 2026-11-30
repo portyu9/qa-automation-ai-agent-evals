@@ -305,10 +305,7 @@ def _validate_codeql_fork_contract(workflow: dict[str, Any], *, path: Path) -> N
     policy = jobs["scanner-policy"]
     if not isinstance(policy, dict) or "if" in policy or "needs" in policy:
         raise WorkflowPolicyError(f"{path}: scanner-policy job must always run")
-    if (
-        policy.get("permissions") != {"contents": "read"}
-        or policy.get("runs-on") != "ubuntu-24.04"
-    ):
+    if policy.get("permissions") != {"contents": "read"} or policy.get("runs-on") != "ubuntu-24.04":
         raise WorkflowPolicyError(f"{path}: candidate scanner policy must be read-only")
     policy_steps = policy.get("steps")
     if not isinstance(policy_steps, list) or len(policy_steps) != 2:
@@ -317,8 +314,7 @@ def _validate_codeql_fork_contract(workflow: dict[str, Any], *, path: Path) -> N
     if (
         not isinstance(checkout, dict)
         or checkout.get("name") != "Checkout candidate scanner policy without credentials"
-        or checkout.get("uses")
-        != "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+        or checkout.get("uses") != "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
         or checkout.get("with") != {"persist-credentials": False}
         or not isinstance(scanner, dict)
         or scanner.get("name") != "Validate scanner coverage in isolated read-only job"
