@@ -1263,7 +1263,7 @@ def self_test() -> None:
         ("retired main preimage", fixture_pr, {**migration["producer_blobs"], WORKFLOW_PATH: ("0" * 40, migration["producer_blobs"][WORKFLOW_PATH][1])}, reviewed_files),
         ("changed workflow replacement", fixture_pr, {**migration["producer_blobs"], WORKFLOW_PATH: (migration["producer_blobs"][WORKFLOW_PATH][0], "1" * 40)}, reviewed_files),
         ("changed scanner replacement", fixture_pr, {**migration["producer_blobs"], ".github/scripts/validate_security_stack.py": (migration["producer_blobs"][".github/scripts/validate_security_stack.py"][0], "2" * 40)}, reviewed_files),
-        ("extra source file", fixture_pr, migration["producer_blobs"], reviewed_files + [{"filename": ".github/scripts/validate_codeql_sarif.py", "status": "modified"}]),
+        ("extra source file", fixture_pr, migration["producer_blobs"], [*reviewed_files, {"filename": ".github/scripts/validate_codeql_sarif.py", "status": "modified"}]),
         ("missing ADR", fixture_pr, migration["producer_blobs"], reviewed_files[:-1]),
     ):
         try:
