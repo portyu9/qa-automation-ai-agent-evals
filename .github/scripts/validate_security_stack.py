@@ -105,6 +105,83 @@ def zizmor_adversarial_self_test(source: str) -> None:
             raise ValueError(f"unsafe zizmor mutation accepted: {label}")
 
 
+
+# The dependency-review action may be updated by Dependabot. Its exact action
+# commit must be immutable, but its accepted release must not be frozen here.
+# Native Dependabot provenance and workflow-diff checks are separate gates.
+DEPENDENCY_REVIEW_USES = re.compile(
+    r"(?m)^\s+uses:\s+actions/dependency-review-action@"
+)
+DEPENDENCY_REVIEW_STEP = re.compile(
+    r"(?m)^      - name: Review dependency changes\n"
+    r"        id: review\n"
+    r"        if: github.event_name == 'pull_request' && "
+    r"steps.dependency_graph.outputs.state == 'available'\n"
+    r"        uses: actions/dependency-review-action@"
+    r"(?P<sha>[0-9a-f]{40}) # v(?P<release>[0-9]+\.[0-9]+\.[0-9]+)\n"
+    r"        with:\n"
+    r'          fail-on-severity: "moderate"\n'
+    r'          vulnerability-check: "true"\n'
+    r'          license-check: "false"\n'
+    r'          warn-only: "false"(?=\n|$)'
+)
+
+
+def dependency_review_contract_is_secure(source: str) -> bool:
+    """Enforce exactly one SHA-pinned, gating, non-warning dependency review."""
+    return (
+        len(DEPENDENCY_REVIEW_USES.findall(source)) == 1
+        and len(DEPENDENCY_REVIEW_STEP.findall(source)) == 1
+    )
+
+
+def dependency_review_adversarial_self_test(source: str) -> None:
+    """Refuse changes to provenance, event scope, fail-closed settings or pin."""
+    matched = DEPENDENCY_REVIEW_STEP.search(source)
+    if matched is None or not dependency_review_contract_is_secure(source):
+        raise ValueError("canonical dependency-review scanner fixture was not accepted")
+    mutations = {
+        "publisher substitution": source.replace(
+            "actions/dependency-review-action@",
+            "attacker/dependency-review-action@",
+            1,
+        ),
+        "mutable tag": source.replace(matched.group("sha"), "v5", 1),
+        "truncated pin": source.replace(
+            matched.group("sha"), matched.group("sha")[:12], 1
+        ),
+        "duplicate invocation": source
+        + "\n        uses: actions/dependency-review-action@"
+        + matched.group("sha"),
+        "missing invocation": source.replace(matched.group(0), "", 1),
+        "unversioned invocation": source.replace(
+            " # v" + matched.group("release"), "", 1
+        ),
+        "warning-only scan": source.replace(
+            '          warn-only: "false"', '          warn-only: "true"', 1
+        ),
+        "disabled vulnerability detection": source.replace(
+            '          vulnerability-check: "true"',
+            '          vulnerability-check: "false"',
+            1,
+        ),
+        "weakened severity gate": source.replace(
+            '          fail-on-severity: "moderate"',
+            '          fail-on-severity: "critical"',
+            1,
+        ),
+        "dependency-graph precondition bypass": source.replace(
+            "if: github.event_name == 'pull_request' && "
+            "steps.dependency_graph.outputs.state == 'available'",
+            "if: always()",
+            1,
+        ),
+    }
+    for label, changed in mutations.items():
+        if dependency_review_contract_is_secure(changed):
+            raise ValueError(f"unsafe dependency-review mutation accepted: {label}")
+
+
 def tracked_files() -> list[Path]:
     result = subprocess.run(
         ["git", "ls-files", "-z"],
@@ -192,7 +269,6 @@ def main() -> int:
         "actionlint": "actionlint_1.7.12_linux_amd64.tar.gz",
         "zizmor version": 'version: "1.30.1"',
         "Actions security gate": "- actions-security",
-        "dependency review": "actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294",
         "semantic workflow security gate": "python .github/scripts/validate_workflow_graph.py",
         "workflow security gate self-test": "python .github/scripts/validate_workflow_graph.py --self-test",
         "workflow pip install integrity gate": "python .github/scripts/validate_workflow_pip_installs.py",
@@ -209,6 +285,14 @@ def main() -> int:
     for name, needle in ci_scanner_contracts.items():
         if needle not in ci_workflow_text:
             errors.append(f"CI workflow is missing mandatory {name} scanner contract")
+
+    if not dependency_review_contract_is_secure(ci_workflow_text):
+        errors.append("CI workflow is missing mandatory dependency review scanner contract")
+    else:
+        try:
+            dependency_review_adversarial_self_test(ci_workflow_text)
+        except ValueError as exc:
+            errors.append(f"dependency review integrity self-test failed: {exc}")
 
     if not zizmor_contract_is_secure(ci_workflow_text):
         errors.append("CI workflow is missing mandatory zizmor scanner contract")
