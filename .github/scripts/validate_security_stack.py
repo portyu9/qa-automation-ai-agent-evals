@@ -105,13 +105,10 @@ def zizmor_adversarial_self_test(source: str) -> None:
             raise ValueError(f"unsafe zizmor mutation accepted: {label}")
 
 
-
 # The dependency-review action may be updated by Dependabot. Its exact action
 # commit must be immutable, but its accepted release must not be frozen here.
 # Native Dependabot provenance and workflow-diff checks are separate gates.
-DEPENDENCY_REVIEW_USES = re.compile(
-    r"(?m)^\s+uses:\s+actions/dependency-review-action@"
-)
+DEPENDENCY_REVIEW_USES = re.compile(r"(?m)^\s+uses:\s+actions/dependency-review-action@")
 DEPENDENCY_REVIEW_STEP = re.compile(
     r"(?m)^      - name: Review dependency changes\n"
     r"        id: review\n"
@@ -147,16 +144,12 @@ def dependency_review_adversarial_self_test(source: str) -> None:
             1,
         ),
         "mutable tag": source.replace(matched.group("sha"), "v5", 1),
-        "truncated pin": source.replace(
-            matched.group("sha"), matched.group("sha")[:12], 1
-        ),
+        "truncated pin": source.replace(matched.group("sha"), matched.group("sha")[:12], 1),
         "duplicate invocation": source
         + "\n        uses: actions/dependency-review-action@"
         + matched.group("sha"),
         "missing invocation": source.replace(matched.group(0), "", 1),
-        "unversioned invocation": source.replace(
-            " # v" + matched.group("release"), "", 1
-        ),
+        "unversioned invocation": source.replace(" # v" + matched.group("release"), "", 1),
         "warning-only scan": source.replace(
             '          warn-only: "false"', '          warn-only: "true"', 1
         ),
