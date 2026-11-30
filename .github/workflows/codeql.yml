@@ -17,8 +17,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Untrusted PR scanner-policy code must never share a mutable workspace
+  # with the CodeQL producer. This separate read-only job retains its veto.
+  scanner-policy:
+    name: Validate source scanner inventory
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout candidate scanner policy without credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate scanner coverage in isolated read-only job
+        run: python3 .github/scripts/validate_security_stack.py
+
   codeql:
     name: CodeQL
+    needs: scanner-policy
     # Every pull_request, including same-repository branches and external
     # forks, must scan and pass the local zero-alert veto using a token that
     # cannot write security events. GitHub's fork permission downgrade alone
@@ -39,7 +56,6 @@ jobs:
         run: |
           python3 -m py_compile .github/scripts/validate_codeql_sarif.py .github/scripts/validate_codeql_sarif_selfcheck.py
           python3 .github/scripts/validate_codeql_sarif_selfcheck.py
-          python3 .github/scripts/validate_security_stack.py
       - name: Initialize CodeQL
         uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
         with:
