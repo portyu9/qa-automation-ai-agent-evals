@@ -81,6 +81,10 @@ SCANNER_ISOLATION_MIGRATION = {
         ".github/scripts/validate_workflow_graph.py": "modified",
         "docs/adr/0092-pin-safe-dependency-review-action-upgrades.md": "added",
     },
+    "auxiliary_blobs": {
+        ".github/scripts/validate_workflow_graph.py": "6c4bdc69812173f349f88af0bb677e7861f69776",
+        "docs/adr/0092-pin-safe-dependency-review-action-upgrades.md": "8aba6cdf2b81f0e6486868f873e8c02df2975200",
+    },
 }
 
 CHECK_NAMES = (
@@ -318,6 +322,19 @@ def _authorize_exact_scanner_isolation_migration(
         len(observed) == len(changed) and observed == grant["changed_files"],
         "scanner isolation migration contains an unreviewed path or status",
     )
+    # Auxiliary policy tests and ADR must also be exactly the reviewed bytes.
+    # A path-only allowlist could otherwise accept a malicious validation script.
+    require(
+        isinstance(head.get("sha"), str) and SHA.fullmatch(head["sha"]) is not None,
+        "scanner migration live head SHA is malformed",
+    )
+    for filename, approved_sha in grant["auxiliary_blobs"].items():
+        urlpath = urllib.parse.quote(filename, safe="/")
+        source = api.get(f"/repos/{REPOSITORY}/contents/{urlpath}?ref={head['sha']}")
+        require(
+            obj(source, "reviewed auxiliary source blob").get("sha") == approved_sha,
+            f"scanner migration auxiliary source no longer matches reviewed bytes: {filename}",
+        )
 
 
 def verify(api: Any, event: Any, *, trusted_main_sha: str | None = None) -> dict[str, str]:
@@ -1244,15 +1261,25 @@ def self_test() -> None:
         "state": "open",
         "draft": False,
         "user": {"login": migration["author"], "id": migration["author_id"]},
-        "head": {"ref": migration["branch"], "repo": {"full_name": REPOSITORY}},
+        "head": {
+            "ref": migration["branch"],
+            "sha": head,
+            "repo": {"full_name": REPOSITORY},
+        },
     }
     file_url = f"/repos/{REPOSITORY}/pulls/{migration['pr']}/files?per_page=100"
+    auxiliary_routes = {
+        f"/repos/{REPOSITORY}/contents/{urllib.parse.quote(path, safe='/')}?ref={head}": {
+            "sha": blob
+        }
+        for path, blob in migration["auxiliary_blobs"].items()
+    }
     reviewed_files = [
         {"filename": filename, "status": status}
         for filename, status in migration["changed_files"].items()
     ]
     _authorize_exact_scanner_isolation_migration(
-        Fake({file_url: reviewed_files}), fixture_pr, migration["producer_blobs"]
+        Fake({file_url: reviewed_files, **auxiliary_routes}), fixture_pr, migration["producer_blobs"]
     )
     for label, altered_pr, altered_blobs, altered_files in (
         (
@@ -1316,12 +1343,27 @@ def self_test() -> None:
     ):
         try:
             _authorize_exact_scanner_isolation_migration(
-                Fake({file_url: altered_files}), altered_pr, altered_blobs
+                Fake({file_url: altered_files, **auxiliary_routes}), altered_pr, altered_blobs
             )
         except Blocked:
             pass
         else:
             raise AssertionError(f"scanner isolation bootstrap admitted: {label}")
+
+    # Auxiliary changed-file identities are immutable, not merely path-scoped.
+    for path in migration["auxiliary_blobs"]:
+        key = f"/repos/{REPOSITORY}/contents/{urllib.parse.quote(path, safe='/')}?ref={head}"
+        corrupted = {**auxiliary_routes, key: {"sha": "9" * 40}}
+        try:
+            _authorize_exact_scanner_isolation_migration(
+                Fake({file_url: reviewed_files, **corrupted}),
+                fixture_pr,
+                migration["producer_blobs"],
+            )
+        except Blocked:
+            pass
+        else:
+            raise AssertionError(f"scanner isolation bootstrap accepted changed auxiliary blob: {path}")
 
     event = {"action": "completed", "workflow_run": event_run}
     require(verify(Fake(lookup), event)["head_sha"] == head, "valid exact-head evidence rejected")
