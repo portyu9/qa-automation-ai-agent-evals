@@ -1123,9 +1123,9 @@ def self_test() -> None:
     for label, mutate in (
         (
             "moved dependency-review upstream tag",
-            lambda routes: routes[
-                "/repos/actions/dependency-review-action/git/ref/tags/v5.0.1"
-            ]["object"].update(sha="9" * 40),
+            lambda routes: routes["/repos/actions/dependency-review-action/git/ref/tags/v5.0.1"][
+                "object"
+            ].update(sha="9" * 40),
         ),
         (
             "moved major vendor tag",
