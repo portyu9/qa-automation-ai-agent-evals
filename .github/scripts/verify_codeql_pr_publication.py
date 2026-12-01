@@ -366,9 +366,10 @@ def verify(api: Any, event: Any, *, trusted_main_sha: str | None = None) -> dict
         head_tree == merge_tree,
         "PR merge tree differs from head; cannot claim exact-source analysis",
     )
-    # The current producer runs candidate-executable scripts before CodeQL.
-    # Treat each executable SHA as trusted-main authority; do not grant a
-    # candidate arbitrary control over the producer or its evidence.
+    # Candidate scanner-inventory execution is isolated in an unprivileged
+    # job whose successful result gates CodeQL on a separate, fresh runner.
+    # Verify the actual CodeQL producer workflow and two SARIF executables
+    # against accepted-main Git blobs before publishing any candidate report.
     producer_blobs: dict[str, tuple[str, str]] = {}
     for path in SAFE_PRODUCER_FILES:
         urlpath = urllib.parse.quote(path, safe="/")
