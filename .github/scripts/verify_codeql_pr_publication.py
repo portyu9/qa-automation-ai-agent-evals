@@ -29,6 +29,7 @@ VENDOR_ACTIONS = frozenset(
     {
         "actions/upload-artifact",
         "actions/download-artifact",
+        "actions/dependency-review-action",
         "actions/setup-python",
         "zizmorcore/zizmor-action",
         "pypa/gh-action-pypi-publish",
@@ -39,7 +40,7 @@ VENDOR_ACTIONS = frozenset(
     }
 )
 VENDOR_PATH = re.compile(
-    r"^/repos/(actions/(?:upload-artifact|download-artifact|setup-python)"
+    r"^/repos/(actions/(?:upload-artifact|download-artifact|dependency-review-action|setup-python)"
     r"|github/codeql-action|ossf/scorecard-action|zizmorcore/zizmor-action"
     r"|pypa/gh-action-pypi-publish)/"
     r"(?:git/ref/tags/v\d+(?:\.\d+){1,2}|git/tags/[0-9a-f]{40}|commits/[0-9a-f]{40})$"
@@ -1057,6 +1058,13 @@ def self_test() -> None:
     group_commit = group[f"/repos/{REPOSITORY}/commits/{head}"]["commit"]
     new_pins = (
         ("actions/setup-python", "7.1.0", "3" * 40, " # v7", " # v7"),
+        (
+            "actions/dependency-review-action",
+            "5.0.1",
+            "8" * 40,
+            " # v5.0.0",
+            " # v5.0.1",
+        ),
         ("zizmorcore/zizmor-action", "0.7.1", "4" * 40, " # v0.6.4", " # v0.7.1"),
         (
             "pypa/gh-action-pypi-publish",
@@ -1105,9 +1113,20 @@ def self_test() -> None:
             "sha": sha,
             "commit": {"verification": {"verified": True, "reason": "valid"}},
         }
+    # Current official dependency-review-action v5.0.1 was independently
+    # verified: refs/tags/v5.0.1 -> signed commit
+    # bbc44d14a204704ccc493733616cd1e93a0321ec.
+    # Do not grant its SHA unconditionally: each future version must satisfy
+    # the same independently queried upstream tag and verified commit checks.
     _authorize_signed_bot_workflow_pins(Fake(group), bot_pr, head)
 
     for label, mutate in (
+        (
+            "moved dependency-review upstream tag",
+            lambda routes: routes["/repos/actions/dependency-review-action/git/ref/tags/v5.0.1"][
+                "object"
+            ].update(sha="9" * 40),
+        ),
         (
             "moved major vendor tag",
             lambda routes: routes["/repos/actions/setup-python/git/ref/tags/v7.1.0"][
@@ -1163,6 +1182,8 @@ def self_test() -> None:
     for bad_vendor in (
         "/repos/untrusted/evil/git/ref/tags/v1.2.3",
         "/repos/actions/setup-python/branches/main",
+        "/repos/actions/dependency-review-action/branches/main",
+        "/repos/actions/dependency-review-action/git/ref/tags/latest",
         "/repos/zizmorcore/zizmor-action/git/ref/tags/latest",
         "/repos/pypa/gh-action-pypi-publish/git/ref/tags/v1.14.3/extra",
     ):
