@@ -1175,8 +1175,11 @@ def self_test() -> None:
         "isolated scanner-inventory source regained CodeQL producer authority",
     )
     require(
-        {WORKFLOW_PATH, ".github/scripts/validate_codeql_sarif.py",
-         ".github/scripts/validate_codeql_sarif_selfcheck.py"}
+        {
+            WORKFLOW_PATH,
+            ".github/scripts/validate_codeql_sarif.py",
+            ".github/scripts/validate_codeql_sarif_selfcheck.py",
+        }
         == set(SAFE_PRODUCER_FILES),
         "trusted SARIF producer file inventory broadened unexpectedly",
     )
@@ -1248,8 +1251,7 @@ def self_test() -> None:
         (
             "modified zero-alert verifier",
             lambda d: d[
-                f"/repos/{REPOSITORY}/contents/"
-                f".github/scripts/validate_codeql_sarif.py?ref={head}"
+                f"/repos/{REPOSITORY}/contents/.github/scripts/validate_codeql_sarif.py?ref={head}"
             ].update(sha="0" * 40),
         ),
         (
@@ -1259,7 +1261,6 @@ def self_test() -> None:
                 f".github/scripts/validate_codeql_sarif_selfcheck.py?ref={head}"
             ].update(sha="0" * 40),
         ),
-
         (
             "unbound artifact",
             lambda d: d[f"/repos/{REPOSITORY}/actions/runs/{run_id}/artifacts?per_page=100"][
