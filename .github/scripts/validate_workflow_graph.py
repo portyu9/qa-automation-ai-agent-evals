@@ -68,7 +68,6 @@ _TRUSTED_JOB_GUARDS: dict[tuple[str, str], str] = {
     ("security.yml", "security-incident"): (
         "always() && (github.event_name == 'schedule' || github.event_name == 'push')"
     ),
-
     ("dependency-governance.yml", "govern"): (
         "github.event_name != 'pull_request' && "
         "(github.event_name != 'push' || "
@@ -770,7 +769,8 @@ def validate_workflow(path: Path) -> None:
             step = steps[0]
             if (
                 not isinstance(step, dict)
-                or step.get("uses") != "actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3"
+                or step.get("uses")
+                != "actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3"
                 or step.get("env", {}).get("GATE_RESULT") != "${{ needs.security-gate.result }}"
             ):
                 raise WorkflowPolicyError(
@@ -935,7 +935,6 @@ jobs:
                 "matching.length > 1",
                 "matching.length > 99",
             ),
-
         )
         for original, unsafe in security_mutations:
             if source_security.count(original) != 1:
