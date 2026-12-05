@@ -757,6 +757,40 @@ def validate_workflow(path: Path) -> None:
                 )
             if dependency == job_id:
                 raise WorkflowPolicyError(f"{path}: job {job_id!r} cannot need itself")
+        if path.name == "security.yml" and job_id == "security-incident":
+            if dependencies != ("security-gate",):
+                raise WorkflowPolicyError(
+                    f"{path}: issue-only security incident must depend on the fail-closed security gate"
+                )
+            steps = job.get("steps", [])
+            if not isinstance(steps, list) or len(steps) != 1:
+                raise WorkflowPolicyError(
+                    f"{path}: issue-only security incident must use exactly one reviewed action"
+                )
+            step = steps[0]
+            if (
+                not isinstance(step, dict)
+                or step.get("uses") != "actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3"
+                or step.get("env", {}).get("GATE_RESULT") != "${{ needs.security-gate.result }}"
+            ):
+                raise WorkflowPolicyError(
+                    f"{path}: incident must use the pinned script and authentic gate result"
+                )
+            incident_script = step.get("with", {}).get("script")
+            if not isinstance(incident_script, str):
+                raise WorkflowPolicyError(f"{path}: incident script is missing")
+            for clause in (
+                "github.rest.git.getRef({ owner, repo, ref: 'heads/main' })",
+                "main.data.object.sha !== context.sha",
+                "String(item.body || '').includes(marker)",
+                "!item.pull_request",
+                "matching.length > 1",
+                "process.env.GATE_RESULT !== 'success'",
+            ):
+                if clause not in incident_script:
+                    raise WorkflowPolicyError(
+                        f"{path}: incident lost its exact-main, dedupe, or gate-proof contract"
+                    )
         graph[job_id] = dependencies
 
         if "uses" in job:
@@ -893,6 +927,15 @@ jobs:
                 "    needs: [security-gate]",
                 "    needs: [security-scan]",
             ),
+            (
+                "main.data.object.sha !== context.sha",
+                "main.data.object.sha === context.sha",
+            ),
+            (
+                "matching.length > 1",
+                "matching.length > 99",
+            ),
+
         )
         for original, unsafe in security_mutations:
             if source_security.count(original) != 1:
