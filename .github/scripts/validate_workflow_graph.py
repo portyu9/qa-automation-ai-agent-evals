@@ -47,6 +47,7 @@ _TRUSTED_JOB_WRITES: dict[str, dict[str, frozenset[str]]] = {
     "codeql.yml": {"codeql-upload": frozenset({"security-events"})},
     "codeql-pr-publisher.yml": {"publish": frozenset({"security-events"})},
     "security-scorecard.yml": {"scorecard": frozenset({"security-events"})},
+    "security.yml": {"security-incident": frozenset({"issues"})},
     "dependency-governance.yml": {
         "govern": frozenset({"actions", "contents", "issues", "pull-requests"}),
     },
@@ -64,6 +65,10 @@ _TRUSTED_JOB_GUARDS: dict[tuple[str, str], str] = {
         "github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.codeql.result == 'success'"
     ),
     ("codeql-pr-publisher.yml", "publish"): "github.ref == 'refs/heads/main'",
+    ("security.yml", "security-incident"): (
+        "always() && (github.event_name == 'schedule' || github.event_name == 'push')"
+    ),
+
     ("dependency-governance.yml", "govern"): (
         "github.event_name != 'pull_request' && "
         "(github.event_name != 'push' || "
@@ -860,6 +865,46 @@ jobs:
             except WorkflowPolicyError:
                 continue
             raise WorkflowPolicyError("governance schedule or authority drift accepted")
+
+        # An issue-only security reconciler can run after a failed current-main
+        # gate, but must never receive branch, scanner or PR write authority.
+        source_security = (WORKFLOW_DIR / "security.yml").read_text(encoding="utf-8")
+        candidate_security = root / "security.yml"
+        candidate_security.write_text(source_security, encoding="utf-8")
+        validate_workflow(candidate_security)
+        security_mutations = (
+            (
+                "      issues: write",
+                "      contents: write",
+            ),
+            (
+                "      issues: write",
+                "      actions: write",
+            ),
+            (
+                "    if: always() && (github.event_name == 'schedule' || github.event_name == 'push')",
+                "    if: always()",
+            ),
+            (
+                "    if: always() && (github.event_name == 'schedule' || github.event_name == 'push')",
+                "    if: always() && github.event_name == 'pull_request'",
+            ),
+            (
+                "    needs: [security-gate]",
+                "    needs: [security-scan]",
+            ),
+        )
+        for original, unsafe in security_mutations:
+            if source_security.count(original) != 1:
+                raise WorkflowPolicyError("security incident negative fixture drift")
+            candidate_security.write_text(
+                source_security.replace(original, unsafe), encoding="utf-8"
+            )
+            try:
+                validate_workflow(candidate_security)
+            except WorkflowPolicyError:
+                continue
+            raise WorkflowPolicyError("security incident privilege or gate mutation accepted")
 
         # The actual pinned CodeQL workflow is a validated positive fixture;
         # each one-line trust regression must fail independently.
