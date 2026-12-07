@@ -136,7 +136,10 @@ def test_accepted_trusted_main_push_wake() -> None:
         ),
         ("        if: github.event_name == 'push'", "        if: always()"),
         ('test "$GITHUB_REF" = "refs/heads/main"', 'test "$GITHUB_REF" != "refs/heads/main"'),
-        ('if ! test "$live_main" = "$GITHUB_SHA"; then', 'if ! test "$live_main" != "$GITHUB_SHA"; then'),
+        (
+            'if ! test "$live_main" = "$GITHUB_SHA"; then',
+            'if ! test "$live_main" != "$GITHUB_SHA"; then',
+        ),
         (
             "/dependency-governance.yml@refs/heads/main",
             "/dependency-governance.yml@refs/heads/candidate",
