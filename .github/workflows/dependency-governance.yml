@@ -144,6 +144,7 @@ jobs:
       statuses: read
     steps:
       - name: Authorize only exact-current-main native push wake
+        id: push_wake
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -153,8 +154,15 @@ jobs:
           test "$GITHUB_REF" = "refs/heads/main"
           test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/dependency-governance.yml@refs/heads/main"
           live_main="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
-          test "$live_main" = "$GITHUB_SHA"
+          [[ "$live_main" =~ ^[0-9a-f]{40}$ ]]
+          if ! test "$live_main" = "$GITHUB_SHA"; then
+            echo "fresh=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Superseded main push: new main requires independent governance qualification."
+            exit 0
+          fi
+          echo "fresh=true" >> "$GITHUB_OUTPUT"
       - name: Authenticate exact-current-main trusted publisher completion
+        id: publisher_wake
         if: github.event_name == 'workflow_run'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -164,7 +172,12 @@ jobs:
           test "$GITHUB_REF" = "refs/heads/main"
           test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/dependency-governance.yml@refs/heads/main"
           live_main="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
-          test "$live_main" = "$GITHUB_SHA"
+          [[ "$live_main" =~ ^[0-9a-f]{40}$ ]]
+          if ! test "$live_main" = "$GITHUB_SHA"; then
+            echo "fresh=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Superseded publisher wake: new main requires its own exact-SHA qualification."
+            exit 0
+          fi
           publisher_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/codeql-pr-publisher.yml" --jq .id)"
           [[ "$publisher_id" =~ ^[1-9][0-9]*$ ]]
           publisher_run="$(jq -er '.workflow_run.id' "$GITHUB_EVENT_PATH")"
@@ -182,17 +195,30 @@ jobs:
               (.event == "workflow_run" or .event == "push" or
                .event == "schedule" or .event == "workflow_dispatch")
               ' >/dev/null
+          echo "fresh=true" >> "$GITHUB_OUTPUT"
       - name: Checkout trusted default-branch governance code only
+        if: >-
+          github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'push' && steps.push_wake.outputs.fresh == 'true') ||
+          (github.event_name == 'workflow_run' && steps.publisher_wake.outputs.fresh == 'true')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
           fetch-depth: 1
       - name: Set up Python
+        if: >-
+          github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'push' && steps.push_wake.outputs.fresh == 'true') ||
+          (github.event_name == 'workflow_run' && steps.publisher_wake.outputs.fresh == 'true')
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
       - name: Validate trusted governance and recovery policy
+        if: >-
+          github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'push' && steps.push_wake.outputs.fresh == 'true') ||
+          (github.event_name == 'workflow_run' && steps.publisher_wake.outputs.fresh == 'true')
         run: |
           python .github/scripts/dependency_governance.py --validate-config --self-test
           python .github/scripts/dependency_recovery.py --validate-config --self-test
@@ -202,6 +228,10 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python .github/scripts/dependency_recovery.py --recover
       - name: Reconcile Dependabot merge authority
+        if: >-
+          github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'push' && steps.push_wake.outputs.fresh == 'true') ||
+          (github.event_name == 'workflow_run' && steps.publisher_wake.outputs.fresh == 'true')
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DEPENDABOT_OWNER_TOKEN: ${{ secrets.DEPENDABOT_OWNER_TOKEN }}
