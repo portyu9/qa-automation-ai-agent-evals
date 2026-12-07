@@ -8,13 +8,18 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
 SCHEMA_VERSION: Final = 1
+MANIFEST_SCHEMA_VERSION: Final = 2
 MUTATION_TOOL: Final = "mutmut"
-MUTATION_TOOL_VERSION: Final = "3.8.1"
+MUTATION_VERSION_SOURCE: Final = "pyproject.toml:project.optional-dependencies.dev"
+_MUTMUT_REQUIREMENT = re.compile(r"^\s*mutmut(?=[\s\[<>=!~;@]|$)", re.IGNORECASE)
+# The current export/CLI contract is qualified for stable Mutmut 3.x only.
+_MUTMUT_EXACT_PIN = re.compile(r"mutmut==(3\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))")
 MINIMUM_ALLOWED_SCORE: Final = 95.0
 _REQUIRED_CAMPAIGNS: Final = frozenset(
     {
@@ -75,6 +80,38 @@ def _exact_string_list(value: object, *, label: str) -> tuple[str, ...]:
     return tuple(result)
 
 
+def read_mutmut_pin(pyproject_path: Path) -> str:
+    """Resolve exactly one supported, unconditional development pin from the subject."""
+    try:
+        project = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        dependencies = project["project"]["optional-dependencies"]["dev"]
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError) as exc:
+        raise DeepMutationPolicyError("cannot resolve Mutmut development pin") from exc
+    if type(dependencies) is not list or any(type(item) is not str for item in dependencies):
+        raise DeepMutationPolicyError("development dependencies must be an exact string array")
+    candidates = [item for item in dependencies if _MUTMUT_REQUIREMENT.match(item)]
+    if len(candidates) != 1:
+        raise DeepMutationPolicyError("expected exactly one Mutmut development requirement")
+    pin = _MUTMUT_EXACT_PIN.fullmatch(candidates[0])
+    if pin is None:
+        raise DeepMutationPolicyError("Mutmut requires an unconditional exact stable 3.x pin")
+    return pin.group(1)
+
+
+def require_installed_mutmut(pyproject_path: Path) -> str:
+    required_version = read_mutmut_pin(pyproject_path)
+    try:
+        installed_version = importlib.metadata.version(MUTATION_TOOL)
+    except importlib.metadata.PackageNotFoundError as exc:
+        raise DeepMutationPolicyError("Mutmut is not installed") from exc
+    if installed_version != required_version:
+        raise DeepMutationPolicyError(
+            f"installed {MUTATION_TOOL} version {installed_version} does not match "
+            f"required {required_version}"
+        )
+    return installed_version
+
+
 def load_manifest(path: Path, *, repository_root: Path | None = None) -> DeepMutationManifest:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -95,16 +132,20 @@ def load_manifest(path: Path, *, repository_root: Path | None = None) -> DeepMut
     }
     if set(payload) != expected_root:
         raise DeepMutationPolicyError("deep mutation manifest root schema does not match policy")
-    if type(payload["schema_version"]) is not int or payload["schema_version"] != SCHEMA_VERSION:
-        raise DeepMutationPolicyError(f"schema_version must be exact integer {SCHEMA_VERSION}")
+    if (
+        type(payload["schema_version"]) is not int
+        or payload["schema_version"] != MANIFEST_SCHEMA_VERSION
+    ):
+        raise DeepMutationPolicyError(
+            f"schema_version must be exact integer {MANIFEST_SCHEMA_VERSION}"
+        )
 
     tool = payload["tool"]
-    if type(tool) is not dict or set(tool) != {"name", "version"}:
-        raise DeepMutationPolicyError("tool must contain exactly name and version")
-    if tool["name"] != MUTATION_TOOL or tool["version"] != MUTATION_TOOL_VERSION:
-        raise DeepMutationPolicyError(
-            f"mutation tool must be exactly {MUTATION_TOOL} {MUTATION_TOOL_VERSION}"
-        )
+    if type(tool) is not dict or tool != {
+        "name": MUTATION_TOOL,
+        "version_source": MUTATION_VERSION_SOURCE,
+    }:
+        raise DeepMutationPolicyError("mutation tool must use the exact project development pin")
 
     minimum_score = payload["minimum_score"]
     if type(minimum_score) not in (int, float):
@@ -338,12 +379,7 @@ def run_deep_mutation(
 ) -> int:
     manifest_bytes = manifest_path.read_bytes()
     manifest = load_manifest(manifest_path, repository_root=repository_root)
-    installed_version = importlib.metadata.version(MUTATION_TOOL)
-    if installed_version != MUTATION_TOOL_VERSION:
-        raise DeepMutationPolicyError(
-            f"installed {MUTATION_TOOL} version {installed_version} does not match "
-            f"required {MUTATION_TOOL_VERSION}"
-        )
+    installed_version = require_installed_mutmut(repository_root / "pyproject.toml")
 
     commit_result = run_command(
         ["git", "rev-parse", "HEAD"], cwd=repository_root, timeout_seconds=30

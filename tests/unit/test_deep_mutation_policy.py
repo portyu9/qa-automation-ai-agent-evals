@@ -148,8 +148,74 @@ def test_manifest_pins_same_mutmut_version_as_development_dependency() -> None:
     payload = _payload()
     project = tomllib.loads(_PYPROJECT.read_text(encoding="utf-8"))
 
-    assert payload["tool"] == {"name": "mutmut", "version": "3.8.1"}
-    assert "mutmut==3.8.1" in project["project"]["optional-dependencies"]["dev"]
+    assert payload["tool"] == {
+        "name": "mutmut",
+        "version_source": "pyproject.toml:project.optional-dependencies.dev",
+    }
+    pin = _RUNNER_MODULE.read_mutmut_pin(_PYPROJECT)
+    assert f"mutmut=={pin}" in project["project"]["optional-dependencies"]["dev"]
+
+
+@pytest.mark.parametrize("version", ["3.99.0", "3.100.1"])
+def test_mutmut_pin_tracks_future_stable_project_updates(tmp_path: Path, version: str) -> None:
+    project = tmp_path / "pyproject.toml"
+    project.write_text(
+        f'[project.optional-dependencies]\ndev = ["mutmut=={version}", "pytest>=9"]\n',
+        encoding="utf-8",
+    )
+    assert _RUNNER_MODULE.read_mutmut_pin(project) == version
+
+
+@pytest.mark.parametrize(
+    "requirements",
+    [
+        [],
+        ["mutmut>=3.8"],
+        ["mutmut==3.*"],
+        ["mutmut==4.0.0"],
+        ["mutmut==3.9.0rc1"],
+        ["mutmut==3.9.0; python_version >= '3.11'"],
+        ["mutmut==3.9.0", "Mutmut>=3.8"],
+        ["mutmut==3.9.0", "mutmut==3.9.0"],
+    ],
+)
+def test_mutmut_pin_rejects_ambiguous_or_unsupported_requirements(
+    tmp_path: Path, requirements: list[str]
+) -> None:
+    project = tmp_path / "pyproject.toml"
+    project.write_text(
+        "[project.optional-dependencies]\ndev = " + json.dumps(requirements),
+        encoding="utf-8",
+    )
+    with pytest.raises(DeepMutationPolicyError, match="Mutmut"):
+        _RUNNER_MODULE.read_mutmut_pin(project)
+
+
+def test_mutmut_pin_rejects_missing_project(tmp_path: Path) -> None:
+    with pytest.raises(DeepMutationPolicyError, match="resolve Mutmut"):
+        _RUNNER_MODULE.read_mutmut_pin(tmp_path / "missing.toml")
+
+
+def test_mutmut_requires_exact_installed_subject_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "pyproject.toml"
+    project.write_text(
+        '[project.optional-dependencies]\ndev = ["mutmut==3.99.0"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(_RUNNER_MODULE.importlib.metadata, "version", lambda _: "3.99.0")
+    assert _RUNNER_MODULE.require_installed_mutmut(project) == "3.99.0"
+    monkeypatch.setattr(_RUNNER_MODULE.importlib.metadata, "version", lambda _: "3.99.1")
+    with pytest.raises(DeepMutationPolicyError, match="does not match"):
+        _RUNNER_MODULE.require_installed_mutmut(project)
+
+
+def test_manifest_rejects_independent_version_pin(tmp_path: Path) -> None:
+    payload = _payload()
+    payload["tool"] = {"name": "mutmut", "version": "3.99.0"}
+    with pytest.raises(DeepMutationPolicyError, match="exact project development pin"):
+        load_manifest(_write_manifest(tmp_path, payload))
 
 
 def test_manifest_rejects_lower_score(tmp_path: Path) -> None:

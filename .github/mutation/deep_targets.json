@@ -1,8 +1,8 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "tool": {
     "name": "mutmut",
-    "version": "3.8.1"
+    "version_source": "pyproject.toml:project.optional-dependencies.dev"
   },
   "minimum_score": 95,
   "max_children": 2,
