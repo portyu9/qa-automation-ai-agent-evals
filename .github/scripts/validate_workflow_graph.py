@@ -941,8 +941,11 @@ jobs:
         )
         for original, unsafe in governance_mutations:
             expected_count = (
-                4 if "steps." in original and "outputs.fresh" in original
-                else 2 if original.startswith('echo "fresh=true"') else 1
+                4
+                if "steps." in original and "outputs.fresh" in original
+                else 2
+                if original.startswith('echo "fresh=true"')
+                else 1
             )
             if source_governance.count(original) != expected_count:
                 raise WorkflowPolicyError("governance negative-test fixture drift")
