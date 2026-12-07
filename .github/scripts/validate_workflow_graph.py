@@ -70,9 +70,8 @@ _TRUSTED_JOB_GUARDS: dict[tuple[str, str], str] = {
     ),
     ("dependency-governance.yml", "govern"): (
         "github.event_name != 'pull_request' && "
-        "(github.event_name != 'push' || "
-        "(github.ref == 'refs/heads/main' && "
-        "github.event.repository.default_branch == 'main')) && "
+        "github.ref == 'refs/heads/main' && "
+        "github.event.repository.default_branch == 'main' && "
         "(github.event_name != 'workflow_run' || "
         "(github.event.workflow_run.conclusion == 'success' && "
         "github.event.workflow_run.head_repository.full_name == github.repository && "
@@ -1024,6 +1023,7 @@ jobs:
         validate_workflow(candidate_governance)
         _self_test_governance_wake_execution(candidate_governance, root)
         governance_mutations = (
+            ("      github.ref == 'refs/heads/main' &&", "      github.ref == 'refs/heads/topic' &&"),
             (
                 "    - cron: '2,12,22,32,42,52 * * * *'",
                 "    - cron: '17 * * * *'",
