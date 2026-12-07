@@ -879,6 +879,118 @@ def validate_workflows(paths: Iterable[Path]) -> tuple[Path, ...]:
     return checked
 
 
+
+def _self_test_governance_wake_execution(workflow_path: Path, root: Path) -> None:
+    """Exercise the actual shell preflights with mocked read-only GitHub API output."""
+    import json
+    import os
+
+    if sys.platform == "win32":
+        return  # The guarded workflows run on Ubuntu's bash/jq environment.
+
+    workflow = _load_workflow(workflow_path)
+    steps = workflow["jobs"]["govern"]["steps"]
+    scripts = {
+        "push": next(
+            item["run"] for item in steps
+            if item.get("name") == "Authorize only exact-current-main native push wake"
+        ),
+        "workflow_run": next(
+            item["run"] for item in steps
+            if item.get("name") == "Authenticate exact-current-main trusted publisher completion"
+        ),
+    }
+
+    mock = root / "gh"
+    mock.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "route = sys.argv[2]\n"
+        "if route.endswith('/git/ref/heads/main'):\n"
+        "    print(os.environ['TEST_CURRENT_MAIN'])\n"
+        "elif route.endswith('/actions/workflows/codeql-pr-publisher.yml'):\n"
+        "    print('12')\n"
+        "elif route.endswith('/actions/runs/13'):\n"
+        "    print(os.environ['TEST_PUBLISHER_RUN'])\n"
+        "else:\n"
+        "    raise SystemExit('unauthorized mock GitHub route: ' + route)\n",
+        encoding="utf-8",
+    )
+    mock.chmod(0o700)
+
+    subject = "a" * 40
+    repository = "portyu9/qa-automation-ai-agent-evals"
+    canonical = {
+        "workflow_id": 12,
+        "name": "Trusted CodeQL PR-head publication",
+        "status": "completed",
+        "conclusion": "success",
+        "head_branch": "main",
+        "head_sha": subject,
+        "repository": {"full_name": repository},
+        "event": "workflow_dispatch",
+    }
+
+    cases = (
+        ("fresh-push", "push", subject, canonical, "fresh=true\n", "refs/heads/main"),
+        ("superseded-push", "push", "b" * 40, canonical, "fresh=false\n", "refs/heads/main"),
+        ("fresh-publisher", "workflow_run", subject, canonical, "fresh=true\n", "refs/heads/main"),
+        ("superseded-publisher", "workflow_run", "b" * 40, canonical, "fresh=false\n", "refs/heads/main"),
+        (
+            "forged-publisher-id", "workflow_run", subject,
+            {**canonical, "workflow_id": 14}, None, "refs/heads/main",
+        ),
+        (
+            "forged-publisher-repository", "workflow_run", subject,
+            {**canonical, "repository": {"full_name": "attacker/other"}}, None,
+            "refs/heads/main",
+        ),
+        ("malformed-live-ref", "push", "not-a-sha", canonical, None, "refs/heads/main"),
+        ("invalid-trigger-ref", "push", subject, canonical, None, "refs/heads/untrusted"),
+    )
+    event_file = root / "publisher-event.json"
+    event_file.write_text('{"workflow_run":{"id":13}}', encoding="utf-8")
+
+    for name, event, live_main, publisher, expected, ref in cases:
+        output = root / f"{name}.output"
+        env = dict(os.environ)
+        env.update(
+            {
+                "PATH": f"{root}{os.pathsep}{os.environ.get('PATH', '')}",
+                "GITHUB_REPOSITORY": repository,
+                "GITHUB_REF": ref,
+                "GITHUB_SHA": subject,
+                "GITHUB_WORKFLOW_REF": (
+                    f"{repository}/.github/workflows/dependency-governance.yml@refs/heads/main"
+                ),
+                "GITHUB_EVENT_NAME": event,
+                "GITHUB_EVENT_PATH": str(event_file),
+                "GITHUB_OUTPUT": str(output),
+                "GH_TOKEN": "offline-read-only-fixture",
+                "TEST_CURRENT_MAIN": live_main,
+                "TEST_PUBLISHER_RUN": json.dumps(publisher),
+            }
+        )
+        finished = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", scripts[event]],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        emitted = output.read_text(encoding="utf-8") if output.is_file() else ""
+        if expected is None:
+            passed = finished.returncode != 0 and "fresh=true" not in emitted
+        else:
+            passed = finished.returncode == 0 and emitted == expected
+        if not passed:
+            raise WorkflowPolicyError(
+                f"live governance shell preflight {name} violated its exact acceptance contract: "
+                f"exit={finished.returncode}, output={emitted!r}, stderr={finished.stderr[-500:]!r}"
+            )
+
+
 def _self_test() -> None:
     with tempfile.TemporaryDirectory(prefix="workflow-policy-") as directory:
         root = Path(directory)
@@ -910,6 +1022,7 @@ jobs:
         candidate_governance = root / "dependency-governance.yml"
         candidate_governance.write_text(source_governance, encoding="utf-8")
         validate_workflow(candidate_governance)
+        _self_test_governance_wake_execution(candidate_governance, root)
         governance_mutations = (
             (
                 "    - cron: '2,12,22,32,42,52 * * * *'",
