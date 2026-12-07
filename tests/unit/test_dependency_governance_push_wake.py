@@ -74,7 +74,7 @@ PUBLISHER_GUARD = """      - name: Authenticate exact-current-main trusted publi
           # The webhook is only a wake signal: independently verify its
           # original GitHub record, never trust a PR artifact or run title.
           gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${publisher_run}" |
-            jq -e --argjson publisher_id "$publisher_id" --arg main "$live_main" \
+            jq -e --argjson publisher_id "$publisher_id" --arg main "$live_main" \\
               --arg repo "$GITHUB_REPOSITORY" '
               .workflow_id == $publisher_id and
               .name == "Trusted CodeQL PR-head publication" and
