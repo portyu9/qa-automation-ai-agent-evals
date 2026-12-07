@@ -24,14 +24,15 @@ TRIGGER = """  push:
     - cron: '2,12,22,32,42,52 * * * *'"""
 JOB_GUARD = """    if: >-
       github.event_name != 'pull_request' &&
-      (github.event_name != 'push' ||
-      (github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main')) &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.default_branch == 'main' &&
       (github.event_name != 'workflow_run' ||
       (github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_sha == github.sha))"""
 PUSH_GUARD = """      - name: Authorize only exact-current-main native push wake
+        id: push_wake
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -41,9 +42,16 @@ PUSH_GUARD = """      - name: Authorize only exact-current-main native push wake
           test "$GITHUB_REF" = "refs/heads/main"
           test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/dependency-governance.yml@refs/heads/main"
           live_main="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
-          test "$live_main" = "$GITHUB_SHA"
+          [[ "$live_main" =~ ^[0-9a-f]{40}$ ]]
+          if ! test "$live_main" = "$GITHUB_SHA"; then
+            echo "fresh=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Superseded main push: new main requires independent governance qualification."
+            exit 0
+          fi
+          echo "fresh=true" >> "$GITHUB_OUTPUT"
 """
 PUBLISHER_GUARD = """      - name: Authenticate exact-current-main trusted publisher completion
+        id: publisher_wake
         if: github.event_name == 'workflow_run'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -53,7 +61,12 @@ PUBLISHER_GUARD = """      - name: Authenticate exact-current-main trusted publi
           test "$GITHUB_REF" = "refs/heads/main"
           test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/dependency-governance.yml@refs/heads/main"
           live_main="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
-          test "$live_main" = "$GITHUB_SHA"
+          [[ "$live_main" =~ ^[0-9a-f]{40}$ ]]
+          if ! test "$live_main" = "$GITHUB_SHA"; then
+            echo "fresh=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Superseded publisher wake: new main requires its own exact-SHA qualification."
+            exit 0
+          fi
           publisher_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/codeql-pr-publisher.yml" --jq .id)"
           [[ "$publisher_id" =~ ^[1-9][0-9]*$ ]]
           publisher_run="$(jq -er '.workflow_run.id' "$GITHUB_EVENT_PATH")"
@@ -61,7 +74,7 @@ PUBLISHER_GUARD = """      - name: Authenticate exact-current-main trusted publi
           # The webhook is only a wake signal: independently verify its
           # original GitHub record, never trust a PR artifact or run title.
           gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${publisher_run}" |
-            jq -e --argjson publisher_id "$publisher_id" --arg main "$live_main" \\
+            jq -e --argjson publisher_id "$publisher_id" --arg main "$live_main" \
               --arg repo "$GITHUB_REPOSITORY" '
               .workflow_id == $publisher_id and
               .name == "Trusted CodeQL PR-head publication" and
@@ -71,6 +84,7 @@ PUBLISHER_GUARD = """      - name: Authenticate exact-current-main trusted publi
               (.event == "workflow_run" or .event == "push" or
                .event == "schedule" or .event == "workflow_dispatch")
               ' >/dev/null
+          echo "fresh=true" >> "$GITHUB_OUTPUT"
 """
 MERGE_ADMISSION = (
     "            schedule|workflow_dispatch|push|workflow_run) args+=(--allow-merge) ;;"
@@ -122,7 +136,7 @@ def test_accepted_trusted_main_push_wake() -> None:
         ),
         ("        if: github.event_name == 'push'", "        if: always()"),
         ('test "$GITHUB_REF" = "refs/heads/main"', 'test "$GITHUB_REF" != "refs/heads/main"'),
-        ('test "$live_main" = "$GITHUB_SHA"', 'test "$live_main" != "$GITHUB_SHA"'),
+        ('if ! test "$live_main" = "$GITHUB_SHA"; then', 'if ! test "$live_main" != "$GITHUB_SHA"; then'),
         (
             "/dependency-governance.yml@refs/heads/main",
             "/dependency-governance.yml@refs/heads/candidate",

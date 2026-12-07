@@ -878,7 +878,6 @@ def validate_workflows(paths: Iterable[Path]) -> tuple[Path, ...]:
     return checked
 
 
-
 def _self_test_governance_wake_execution(workflow_path: Path, root: Path) -> None:
     """Exercise the actual shell preflights with mocked read-only GitHub API output."""
     import json
@@ -891,11 +890,13 @@ def _self_test_governance_wake_execution(workflow_path: Path, root: Path) -> Non
     steps = workflow["jobs"]["govern"]["steps"]
     scripts = {
         "push": next(
-            item["run"] for item in steps
+            item["run"]
+            for item in steps
             if item.get("name") == "Authorize only exact-current-main native push wake"
         ),
         "workflow_run": next(
-            item["run"] for item in steps
+            item["run"]
+            for item in steps
             if item.get("name") == "Authenticate exact-current-main trusted publisher completion"
         ),
     }
@@ -934,14 +935,28 @@ def _self_test_governance_wake_execution(workflow_path: Path, root: Path) -> Non
         ("fresh-push", "push", subject, canonical, "fresh=true\n", "refs/heads/main"),
         ("superseded-push", "push", "b" * 40, canonical, "fresh=false\n", "refs/heads/main"),
         ("fresh-publisher", "workflow_run", subject, canonical, "fresh=true\n", "refs/heads/main"),
-        ("superseded-publisher", "workflow_run", "b" * 40, canonical, "fresh=false\n", "refs/heads/main"),
         (
-            "forged-publisher-id", "workflow_run", subject,
-            {**canonical, "workflow_id": 14}, None, "refs/heads/main",
+            "superseded-publisher",
+            "workflow_run",
+            "b" * 40,
+            canonical,
+            "fresh=false\n",
+            "refs/heads/main",
         ),
         (
-            "forged-publisher-repository", "workflow_run", subject,
-            {**canonical, "repository": {"full_name": "attacker/other"}}, None,
+            "forged-publisher-id",
+            "workflow_run",
+            subject,
+            {**canonical, "workflow_id": 14},
+            None,
+            "refs/heads/main",
+        ),
+        (
+            "forged-publisher-repository",
+            "workflow_run",
+            subject,
+            {**canonical, "repository": {"full_name": "attacker/other"}},
+            None,
             "refs/heads/main",
         ),
         ("malformed-live-ref", "push", "not-a-sha", canonical, None, "refs/heads/main"),
@@ -1023,7 +1038,10 @@ jobs:
         validate_workflow(candidate_governance)
         _self_test_governance_wake_execution(candidate_governance, root)
         governance_mutations = (
-            ("      github.ref == 'refs/heads/main' &&", "      github.ref == 'refs/heads/topic' &&"),
+            (
+                "      github.ref == 'refs/heads/main' &&",
+                "      github.ref == 'refs/heads/topic' &&",
+            ),
             (
                 "    - cron: '2,12,22,32,42,52 * * * *'",
                 "    - cron: '17 * * * *'",
