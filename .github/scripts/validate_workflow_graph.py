@@ -70,9 +70,8 @@ _TRUSTED_JOB_GUARDS: dict[tuple[str, str], str] = {
     ),
     ("dependency-governance.yml", "govern"): (
         "github.event_name != 'pull_request' && "
-        "(github.event_name != 'push' || "
-        "(github.ref == 'refs/heads/main' && "
-        "github.event.repository.default_branch == 'main')) && "
+        "github.ref == 'refs/heads/main' && "
+        "github.event.repository.default_branch == 'main' && "
         "(github.event_name != 'workflow_run' || "
         "(github.event.workflow_run.conclusion == 'success' && "
         "github.event.workflow_run.head_repository.full_name == github.repository && "
@@ -698,7 +697,40 @@ def _validate_dependabot_reconciliation_contract(workflow: dict[str, Any], *, pa
         names.index(name) for name in expected_order
     ):
         raise WorkflowPolicyError(f"{path}: trusted publisher guard must precede checkout")
+    push = steps[names.index(expected_order[0])]
     guard = steps[names.index(expected_order[1])]
+    if push.get("id") != "push_wake" or push.get("if") != "github.event_name == 'push'":
+        raise WorkflowPolicyError(f"{path}: push freshness guard identity drift")
+    if guard.get("id") != "publisher_wake":
+        raise WorkflowPolicyError(f"{path}: publisher freshness guard identity drift")
+    wake_admission = (
+        "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || "
+        "(github.event_name == 'push' && steps.push_wake.outputs.fresh == 'true') || "
+        "(github.event_name == 'workflow_run' && steps.publisher_wake.outputs.fresh == 'true')"
+    )
+    for step_name in (
+        "Checkout trusted default-branch governance code only",
+        "Set up Python",
+        "Validate trusted governance and recovery policy",
+        "Reconcile Dependabot merge authority",
+    ):
+        if names.count(step_name) != 1:
+            raise WorkflowPolicyError(f"{path}: missing or repeated privileged step {step_name}")
+        if steps[names.index(step_name)].get("if") != wake_admission:
+            raise WorkflowPolicyError(f"{path}: {step_name} bypasses current-main attestation")
+    push_command = push.get("run", "")
+    for fragment in (
+        'test "$GITHUB_REF" = "refs/heads/main"',
+        '[[ "$live_main" =~ ^[0-9a-f]{40}$ ]]',
+        'if ! test "$live_main" = "$GITHUB_SHA"; then',
+        'echo "fresh=false" >> "$GITHUB_OUTPUT"',
+        'echo "fresh=true" >> "$GITHUB_OUTPUT"',
+        "exit 0",
+    ):
+        if not isinstance(push_command, str) or push_command.count(fragment) != 1:
+            raise WorkflowPolicyError(f"{path}: push stale-wake check drift")
+    if push_command.index('echo "fresh=true"') < push_command.index('if ! test "$live_main"'):
+        raise WorkflowPolicyError(f"{path}: push authorizes before freshness")
     if guard.get("if") != "github.event_name == 'workflow_run'":
         raise WorkflowPolicyError(f"{path}: trusted publisher guard must run for every wake")
     if guard.get("env") != {"GH_TOKEN": "${{ github.token }}"}:
@@ -706,7 +738,11 @@ def _validate_dependabot_reconciliation_contract(workflow: dict[str, Any], *, pa
     command = guard.get("run", "")
     for fragment in (
         'test "$GITHUB_REF" = "refs/heads/main"',
-        'test "$live_main" = "$GITHUB_SHA"',
+        '[[ "$live_main" =~ ^[0-9a-f]{40}$ ]]',
+        'if ! test "$live_main" = "$GITHUB_SHA"; then',
+        'echo "fresh=false" >> "$GITHUB_OUTPUT"',
+        'echo "fresh=true" >> "$GITHUB_OUTPUT"',
+        "exit 0",
         "actions/workflows/codeql-pr-publisher.yml",
         "publisher_run=",
         "actions/runs/${publisher_run}",
@@ -717,6 +753,8 @@ def _validate_dependabot_reconciliation_contract(workflow: dict[str, Any], *, pa
     ):
         if command.count(fragment) != 1:
             raise WorkflowPolicyError(f"{path}: exact publisher provenance check drift")
+    if command.index('echo "fresh=true"') < command.index("actions/runs/"):
+        raise WorkflowPolicyError(f"{path}: publisher authorizes before verified completion")
     admission = steps[names.index(expected_order[3])].get("run", "")
     if "schedule|workflow_dispatch|push|workflow_run) args+=(--allow-merge)" not in admission:
         raise WorkflowPolicyError(f"{path}: authenticated publisher wake lost merge admission")
@@ -840,6 +878,133 @@ def validate_workflows(paths: Iterable[Path]) -> tuple[Path, ...]:
     return checked
 
 
+def _self_test_governance_wake_execution(workflow_path: Path, root: Path) -> None:
+    """Exercise the actual shell preflights with mocked read-only GitHub API output."""
+    import json
+    import os
+
+    if sys.platform == "win32":
+        return  # The guarded workflows run on Ubuntu's bash/jq environment.
+
+    workflow = _load_workflow(workflow_path)
+    steps = workflow["jobs"]["govern"]["steps"]
+    scripts = {
+        "push": next(
+            item["run"]
+            for item in steps
+            if item.get("name") == "Authorize only exact-current-main native push wake"
+        ),
+        "workflow_run": next(
+            item["run"]
+            for item in steps
+            if item.get("name") == "Authenticate exact-current-main trusted publisher completion"
+        ),
+    }
+
+    mock = root / "gh"
+    mock.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "route = sys.argv[2]\n"
+        "if route.endswith('/git/ref/heads/main'):\n"
+        "    print(os.environ['TEST_CURRENT_MAIN'])\n"
+        "elif route.endswith('/actions/workflows/codeql-pr-publisher.yml'):\n"
+        "    print('12')\n"
+        "elif route.endswith('/actions/runs/13'):\n"
+        "    print(os.environ['TEST_PUBLISHER_RUN'])\n"
+        "else:\n"
+        "    raise SystemExit('unauthorized mock GitHub route: ' + route)\n",
+        encoding="utf-8",
+    )
+    mock.chmod(0o700)
+
+    subject = "a" * 40
+    repository = "portyu9/qa-automation-ai-agent-evals"
+    canonical = {
+        "workflow_id": 12,
+        "name": "Trusted CodeQL PR-head publication",
+        "status": "completed",
+        "conclusion": "success",
+        "head_branch": "main",
+        "head_sha": subject,
+        "repository": {"full_name": repository},
+        "event": "workflow_dispatch",
+    }
+
+    cases = (
+        ("fresh-push", "push", subject, canonical, "fresh=true\n", "refs/heads/main"),
+        ("superseded-push", "push", "b" * 40, canonical, "fresh=false\n", "refs/heads/main"),
+        ("fresh-publisher", "workflow_run", subject, canonical, "fresh=true\n", "refs/heads/main"),
+        (
+            "superseded-publisher",
+            "workflow_run",
+            "b" * 40,
+            canonical,
+            "fresh=false\n",
+            "refs/heads/main",
+        ),
+        (
+            "forged-publisher-id",
+            "workflow_run",
+            subject,
+            {**canonical, "workflow_id": 14},
+            None,
+            "refs/heads/main",
+        ),
+        (
+            "forged-publisher-repository",
+            "workflow_run",
+            subject,
+            {**canonical, "repository": {"full_name": "attacker/other"}},
+            None,
+            "refs/heads/main",
+        ),
+        ("malformed-live-ref", "push", "not-a-sha", canonical, None, "refs/heads/main"),
+        ("invalid-trigger-ref", "push", subject, canonical, None, "refs/heads/untrusted"),
+    )
+    event_file = root / "publisher-event.json"
+    event_file.write_text('{"workflow_run":{"id":13}}', encoding="utf-8")
+
+    for name, event, live_main, publisher, expected, ref in cases:
+        output = root / f"{name}.output"
+        env = dict(os.environ)
+        env.update(
+            {
+                "PATH": f"{root}{os.pathsep}{os.environ.get('PATH', '')}",
+                "GITHUB_REPOSITORY": repository,
+                "GITHUB_REF": ref,
+                "GITHUB_SHA": subject,
+                "GITHUB_WORKFLOW_REF": (
+                    f"{repository}/.github/workflows/dependency-governance.yml@refs/heads/main"
+                ),
+                "GITHUB_EVENT_NAME": event,
+                "GITHUB_EVENT_PATH": str(event_file),
+                "GITHUB_OUTPUT": str(output),
+                "GH_TOKEN": "offline-read-only-fixture",
+                "TEST_CURRENT_MAIN": live_main,
+                "TEST_PUBLISHER_RUN": json.dumps(publisher),
+            }
+        )
+        finished = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", scripts[event]],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        emitted = output.read_text(encoding="utf-8") if output.is_file() else ""
+        if expected is None:
+            passed = finished.returncode != 0 and "fresh=true" not in emitted
+        else:
+            passed = finished.returncode == 0 and emitted == expected
+        if not passed:
+            raise WorkflowPolicyError(
+                f"live governance shell preflight {name} violated its exact acceptance contract: "
+                f"exit={finished.returncode}, output={emitted!r}, stderr={finished.stderr[-500:]!r}"
+            )
+
+
 def _self_test() -> None:
     with tempfile.TemporaryDirectory(prefix="workflow-policy-") as directory:
         root = Path(directory)
@@ -871,7 +1036,12 @@ jobs:
         candidate_governance = root / "dependency-governance.yml"
         candidate_governance.write_text(source_governance, encoding="utf-8")
         validate_workflow(candidate_governance)
+        _self_test_governance_wake_execution(candidate_governance, root)
         governance_mutations = (
+            (
+                "      github.ref == 'refs/heads/main' &&",
+                "      github.ref == 'refs/heads/topic' &&",
+            ),
             (
                 "    - cron: '2,12,22,32,42,52 * * * *'",
                 "    - cron: '17 * * * *'",
@@ -887,9 +1057,28 @@ jobs:
                 '.head_branch == "main" and .head_sha == $main',
                 '.head_branch == "main" and .head_sha != $main',
             ),
+            (
+                "steps.publisher_wake.outputs.fresh == 'true'",
+                "steps.publisher_wake.outputs.fresh == 'false'",
+            ),
+            (
+                "steps.push_wake.outputs.fresh == 'true'",
+                "steps.push_wake.outputs.fresh == 'false'",
+            ),
+            (
+                'echo "fresh=true" >> "$GITHUB_OUTPUT"',
+                'echo "fresh=true" >> "$GITHUB_STEP_SUMMARY"',
+            ),
         )
         for original, unsafe in governance_mutations:
-            if source_governance.count(original) != 1:
+            expected_count = (
+                4
+                if "steps." in original and "outputs.fresh" in original
+                else 2
+                if original.startswith('echo "fresh=true"')
+                else 1
+            )
+            if source_governance.count(original) != expected_count:
                 raise WorkflowPolicyError("governance negative-test fixture drift")
             candidate_governance.write_text(
                 source_governance.replace(original, unsafe), encoding="utf-8"
