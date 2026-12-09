@@ -26,7 +26,7 @@ classifiers = [
 dependencies = ["pydantic>=2.12.2,<3", "typer>=0.16,<1"]
 
 [project.optional-dependencies]
-openai = ["openai-agents==0.26.1"]
+openai = ["openai-agents==0.26.2"]
 mcp = [
   "httpx2>=2.12.0,<3",
   "mcp==2.3.0",
@@ -36,7 +36,7 @@ mcp = [
 dev = [
   "bandit>=1.8,<2",
   "hypothesis>=6.100,<7",
-  "mutmut==3.9.0",
+  "mutmut==3.10.0",
   "mypy>=1.14,<3",
   "pip-audit>=2.8,<3",
   "pytest>=9,<10",
