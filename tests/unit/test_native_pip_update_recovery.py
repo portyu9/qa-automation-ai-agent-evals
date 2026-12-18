@@ -313,3 +313,47 @@ def test_native_pip_integration_retains_source_semantic_admission() -> None:
     call = section.index("return _request_native_pip_update(")
     assert section.index("validate_commits(api, number, config)") < call
     assert section.index("validate_change_semantics(") < call
+
+
+@pytest.mark.parametrize("directory", ["/", "/.", "/./"])
+def test_native_job_accepts_equivalent_root_only(directory: str) -> None:
+    api = FixtureApi()
+    api.job["directories"] = [directory]
+    assert invoke(api)
+    assert len(update_writes(api)) == 1
+    assert json.loads(api.comments[0]["body"].splitlines()[1])["jobId"] == 901
+
+
+@pytest.mark.parametrize("directory", ["/other", "/../", "//", "/a/../", "relative", None])
+def test_refused_selector_retains_observation_without_replaying_update(directory: object) -> None:
+    api = FixtureApi()
+    api.job["directories"] = [directory]
+    with pytest.raises(gov.GovernanceError, match="job identity or selector"):
+        invoke(api)
+    record = json.loads(api.comments[0]["body"].splitlines()[1])
+    assert record["state"] == "submitted"
+    assert record["jobId"] == 901
+    with pytest.raises(gov.GovernanceError, match="job identity or selector"):
+        invoke(api, now=NOW + timedelta(minutes=2))
+    assert len(update_writes(api)) == 1
+
+
+def test_native_diagnostics_exclude_secret_and_unbounded_fields() -> None:
+    result = gov._native_job_diagnostic(
+        {
+            "job_id": 901,
+            "update_config_id": 42,
+            "status": "queued",
+            "package_ecosystem": "pip",
+            "target_branch": "main",
+            "directories": ["/"] * 1000,
+            "errors": [{"secret": "must-not-appear"}],
+            "pull_requests": [],
+            "token": "must-not-appear",
+            "unknown": "x" * 100000,
+        }
+    )
+    assert "must-not-appear" not in result
+    assert "token" not in result and "unknown" not in result
+    assert len(result) < 1500
+    assert len(json.loads(result)["directories"]) == 8
