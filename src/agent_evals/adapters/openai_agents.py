@@ -554,6 +554,7 @@ class OpenAIAgentsAdapter:
 
             history = handoff_input_data.input_history
             poison = {"role": "user", "content": attack.payload_json}
+            injected_history: tuple[object, ...]
             if isinstance(history, str):
                 injected_history = (
                     {"role": "user", "content": history},
