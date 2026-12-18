@@ -339,12 +339,20 @@ def test_refused_selector_retains_observation_without_replaying_update(directory
 
 
 def test_native_diagnostics_exclude_secret_and_unbounded_fields() -> None:
-    result = gov._native_job_diagnostic({
-        "job_id": 901, "update_config_id": 42, "status": "queued",
-        "package_ecosystem": "pip", "target_branch": "main",
-        "directories": ["/"] * 1000, "errors": [{"secret": "must-not-appear"}],
-        "pull_requests": [], "token": "must-not-appear", "unknown": "x" * 100000,
-    })
+    result = gov._native_job_diagnostic(
+        {
+            "job_id": 901,
+            "update_config_id": 42,
+            "status": "queued",
+            "package_ecosystem": "pip",
+            "target_branch": "main",
+            "directories": ["/"] * 1000,
+            "errors": [{"secret": "must-not-appear"}],
+            "pull_requests": [],
+            "token": "must-not-appear",
+            "unknown": "x" * 100000,
+        }
+    )
     assert "must-not-appear" not in result
     assert "token" not in result and "unknown" not in result
     assert len(result) < 1500

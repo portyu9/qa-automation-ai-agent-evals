@@ -37,26 +37,40 @@ def evidence(monkeypatch: pytest.MonkeyPatch) -> tuple:
         def __init__(self) -> None:
             owner = {"login": CONFIG["ownerApprovalLogin"], "id": CONFIG["ownerApprovalUserId"]}
             self.pr = {
-                "number": 17, "head": {"sha": HEAD, "ref": "dependabot/pip/fixture"},
+                "number": 17,
+                "head": {"sha": HEAD, "ref": "dependabot/pip/fixture"},
                 "base": {"sha": BASE},
             }
             self.run = {
-                "id": 901, "name": "ci", "path": ".github/workflows/ci.yml",
-                "head_sha": HEAD, "head_branch": "dependabot/pip/fixture",
+                "id": 901,
+                "name": "ci",
+                "path": ".github/workflows/ci.yml",
+                "head_sha": HEAD,
+                "head_branch": "dependabot/pip/fixture",
                 "head_repository": {"full_name": self.repository},
-                "event": "pull_request", "status": "completed", "conclusion": "failure",
-                "run_attempt": 1, "actor": owner, "triggering_actor": owner,
+                "event": "pull_request",
+                "status": "completed",
+                "conclusion": "failure",
+                "run_attempt": 1,
+                "actor": owner,
+                "triggering_actor": owner,
             }
             self.runs = [self.run]
             self.jobs = [
                 {"id": 91, "name": "ci-gate", "status": "completed", "conclusion": "success"},
                 {
-                    "id": 92, "name": "Package integrity", "status": "completed",
-                    "conclusion": "failure", "steps": [{
-                        "name": WAIT_STEP, "conclusion": "failure",
-                        "started_at": "2026-12-18T12:00:00Z",
-                        "completed_at": "2026-12-18T12:05:00Z",
-                    }],
+                    "id": 92,
+                    "name": "Package integrity",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "steps": [
+                        {
+                            "name": WAIT_STEP,
+                            "conclusion": "failure",
+                            "started_at": "2026-12-18T12:00:00Z",
+                            "completed_at": "2026-12-18T12:05:00Z",
+                        }
+                    ],
                 },
             ]
             self.writes: list[str] = []
@@ -102,8 +116,12 @@ def test_current_independent_proof_allows_one_exact_wait_gate_rerun(evidence: tu
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("run_attempt", 2), ("run_attempt", True), ("conclusion", "cancelled"),
-        ("status", "in_progress"), ("head_sha", "c" * 40), ("path", "other"),
+        ("run_attempt", 2),
+        ("run_attempt", True),
+        ("conclusion", "cancelled"),
+        ("status", "in_progress"),
+        ("head_sha", "c" * 40),
+        ("path", "other"),
         ("head_repository", {"full_name": "attacker/fork"}),
         ("actor", {"login": "other", "id": 1}),
         ("triggering_actor", {"login": CONFIG["ownerApprovalLogin"], "id": 1}),
@@ -127,7 +145,9 @@ def test_newer_run_cannot_borrow_an_older_failure(evidence: tuple) -> None:
     verify.assert_not_called()
 
 
-@pytest.mark.parametrize("mutation", ["other-job", "other-step", "two-jobs", "two-steps", "pending"])
+@pytest.mark.parametrize(
+    "mutation", ["other-job", "other-step", "two-jobs", "two-steps", "pending"]
+)
 def test_tests_and_mixed_failures_cannot_retry(evidence: tuple, mutation: str) -> None:
     api, verify, _, _, _ = evidence
     failed = api.jobs[-1]
@@ -146,15 +166,16 @@ def test_tests_and_mixed_failures_cannot_retry(evidence: tuple, mutation: str) -
     verify.assert_not_called()
 
 
-@pytest.mark.parametrize("logline", [
-    "2026-12-18T12:04:59Z AssertionError",
-    "2026-12-18T12:06:00Z " + EXPIRED,
-    EXPIRED,
-    "2026-12-18T12:04:59Z " + EXPIRED + "\n2026-12-18T12:04:59Z " + EXPIRED,
-])
-def test_exact_single_time_bounded_wait_failure_is_mandatory(
-    evidence: tuple, logline: str
-) -> None:
+@pytest.mark.parametrize(
+    "logline",
+    [
+        "2026-12-18T12:04:59Z AssertionError",
+        "2026-12-18T12:06:00Z " + EXPIRED,
+        EXPIRED,
+        "2026-12-18T12:04:59Z " + EXPIRED + "\n2026-12-18T12:04:59Z " + EXPIRED,
+    ],
+)
+def test_exact_single_time_bounded_wait_failure_is_mandatory(evidence: tuple, logline: str) -> None:
     api, verify, _, logs, _ = evidence
     logs.return_value = logline
     assert not gov._recover_late_native_codeql(api, api.pr, CONFIG)
