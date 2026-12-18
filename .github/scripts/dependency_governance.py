@@ -1333,7 +1333,9 @@ def _native_pip_update_selector(config: dict[str, Any]) -> dict[str, str]:
     directories: set[str] = set()
     for path in paths:
         if (
-            not isinstance(path, str) or path.startswith("/") or "\\" in path
+            not isinstance(path, str)
+            or path.startswith("/")
+            or "\\" in path
             or any(part in {"", ".", ".."} for part in path.split("/"))
         ):
             raise GovernanceError("native pip manifest path is not canonical")
@@ -1342,14 +1344,19 @@ def _native_pip_update_selector(config: dict[str, Any]) -> dict[str, str]:
     if len(directories) != 1:
         raise GovernanceError("native pip update requires one unambiguous manifest directory")
     return {
-        "package_ecosystem": "pip", "directory": directories.pop(),
+        "package_ecosystem": "pip",
+        "directory": directories.pop(),
         "target_branch": config["baseBranch"],
     }
 
 
 def _request_native_pip_update(
-    api: GitHubApi, pr: dict[str, Any], config: dict[str, Any],
-    *, live_sha: str, observed_at: datetime | None = None,
+    api: GitHubApi,
+    pr: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    live_sha: str,
+    observed_at: datetime | None = None,
 ) -> bool:
     """Observe native job identity without rewriting, generating locks or approving."""
     number = pr["number"]
@@ -1365,7 +1372,8 @@ def _request_native_pip_update(
     def current_subject() -> None:
         current = api.get(f"/pulls/{number}")
         if (
-            current.get("number") != number or current.get("state") != "open"
+            current.get("number") != number
+            or current.get("state") != "open"
             or current.get("draft") is not False
             or (current.get("user") or {}).get("login") != BOT_LOGIN
             or (current.get("user") or {}).get("id") != BOT_USER_ID
@@ -1400,7 +1408,8 @@ def _request_native_pip_update(
     current_subject()
     comments = api.list_all(f"/issues/{number}/comments", max_pages=config["maxPaginationPages"])
     matches = [
-        row for row in comments
+        row
+        for row in comments
         if authentic(row) and marker in str(row.get("body") or "").splitlines()
     ]
     if len(matches) > 1:
@@ -1408,11 +1417,17 @@ def _request_native_pip_update(
     fresh = not matches
     if fresh:
         record = {
-            "schemaVersion": 1, "head": head_sha, "acceptedMain": live_sha,
-            "request": selector, "state": "intent", "jobId": None,
+            "schemaVersion": 1,
+            "head": head_sha,
+            "acceptedMain": live_sha,
+            "request": selector,
+            "state": "intent",
+            "jobId": None,
         }
         current_subject()
-        receipt = api.post(f"/issues/{number}/comments", {"body": render(record)}, token=owner_token)
+        receipt = api.post(
+            f"/issues/{number}/comments", {"body": render(record)}, token=owner_token
+        )
         if not isinstance(receipt, dict) or not authentic(receipt):
             raise GovernanceError("native pip intent owner identity is invalid")
     else:
@@ -1427,8 +1442,10 @@ def _request_native_pip_update(
         if (
             not isinstance(record, dict)
             or set(record) != {"schemaVersion", "head", "acceptedMain", "request", "state", "jobId"}
-            or type(record.get("schemaVersion")) is not int or record["schemaVersion"] != 1
-            or record.get("head") != head_sha or record.get("request") != selector
+            or type(record.get("schemaVersion")) is not int
+            or record["schemaVersion"] != 1
+            or record.get("head") != head_sha
+            or record.get("request") != selector
             or not isinstance(record.get("acceptedMain"), str)
             or SHA.fullmatch(record["acceptedMain"]) is None
             or record.get("state") not in {"intent", "submitted"}
@@ -1449,15 +1466,16 @@ def _request_native_pip_update(
     def validate_job(job: Any) -> dict[str, Any]:
         if (
             not isinstance(job, dict)
-            or type(job.get("job_id")) is not int or job["job_id"] < 1
-            or type(job.get("update_config_id")) is not int or job["update_config_id"] < 1
+            or type(job.get("job_id")) is not int
+            or job["job_id"] < 1
+            or type(job.get("update_config_id")) is not int
+            or job["update_config_id"] < 1
             or job.get("package_ecosystem") != selector["package_ecosystem"]
             or job.get("directories") != [selector["directory"]]
             or job.get("target_branch") != selector["target_branch"]
             or job.get("multi_ecosystem_group") is not None
-            or job.get("status") not in {
-                "queued", "running", "in_progress", "completed", "failed", "cancelled"
-            }
+            or job.get("status")
+            not in {"queued", "running", "in_progress", "completed", "failed", "cancelled"}
             or not isinstance(job.get("errors"), list)
             or not isinstance(job.get("pull_requests"), list)
             or any(type(item) is not int or item < 1 for item in job["pull_requests"])
@@ -1473,30 +1491,50 @@ def _request_native_pip_update(
         if not fresh and age() >= timedelta(seconds=30):
             raise GovernanceError("native pip publication uncertain outside coalescing window")
         current_subject()
-        job = validate_job(api.request(
-            "POST", "/dependabot/updates", selector,
-            token=owner_token, api_version="2026-03-10",
-        ))
+        job = validate_job(
+            api.request(
+                "POST",
+                "/dependabot/updates",
+                selector,
+                token=owner_token,
+                api_version="2026-03-10",
+            )
+        )
         record = {**record, "state": "submitted", "jobId": job["job_id"]}
         api.request(
-            "PATCH", f"/issues/comments/{receipt['id']}",
-            {"body": render(record)}, token=owner_token,
+            "PATCH",
+            f"/issues/comments/{receipt['id']}",
+            {"body": render(record)},
+            token=owner_token,
         )
     else:
         job_id = record["jobId"]
         if type(job_id) is not int or job_id < 1:
             raise GovernanceError("native pip receipt job ID is invalid")
-        job = validate_job(api.request(
-            "GET", f"/dependabot/updates/{job_id}",
-            token=owner_token, api_version="2026-03-10",
-        ))
+        job = validate_job(
+            api.request(
+                "GET",
+                f"/dependabot/updates/{job_id}",
+                token=owner_token,
+                api_version="2026-03-10",
+            )
+        )
         if job["job_id"] != job_id:
             raise GovernanceError("native pip monitor returned another job")
-    print(json.dumps({
-        "decision": "native-pip-update-observed", "pr": number, "head": head_sha,
-        "jobId": job["job_id"], "status": job["status"], "request": selector,
-        "pullRequests": job["pull_requests"],
-    }, sort_keys=True))
+    print(
+        json.dumps(
+            {
+                "decision": "native-pip-update-observed",
+                "pr": number,
+                "head": head_sha,
+                "jobId": job["job_id"],
+                "status": job["status"],
+                "request": selector,
+                "pullRequests": job["pull_requests"],
+            },
+            sort_keys=True,
+        )
+    )
     if job["errors"] or job["status"] in {"failed", "cancelled"}:
         raise GovernanceError("native pip update job failed; no write replay or merge authorized")
     if job["status"] == "completed":

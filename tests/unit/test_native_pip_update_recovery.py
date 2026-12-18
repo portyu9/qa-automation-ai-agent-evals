@@ -28,25 +28,36 @@ class FixtureApi:
 
     def __init__(self) -> None:
         self.pr = {
-            "number": 17, "state": "open", "draft": False, "labels": [],
+            "number": 17,
+            "state": "open",
+            "draft": False,
+            "labels": [],
             "user": {"login": gov.BOT_LOGIN, "id": gov.BOT_USER_ID},
             "head": {
-                "sha": HEAD, "ref": "dependabot/pip/fixture",
+                "sha": HEAD,
+                "ref": "dependabot/pip/fixture",
                 "repo": {"full_name": self.repository},
             },
             "base": {"sha": OLD, "ref": "main", "repo": {"full_name": self.repository}},
         }
         self.main = MAIN
         self.owner = {
-            "login": CONFIG["ownerApprovalLogin"], "id": CONFIG["ownerApprovalUserId"],
+            "login": CONFIG["ownerApprovalLogin"],
+            "id": CONFIG["ownerApprovalUserId"],
         }
         self.comments: list[dict] = []
         self.calls: list[tuple] = []
         self.fail_post = False
         self.job = {
-            "job_id": 901, "update_config_id": 42, "status": "queued",
-            "package_ecosystem": "pip", "directories": ["/"], "target_branch": "main",
-            "multi_ecosystem_group": None, "errors": [], "pull_requests": [],
+            "job_id": 901,
+            "update_config_id": 42,
+            "status": "queued",
+            "package_ecosystem": "pip",
+            "directories": ["/"],
+            "target_branch": "main",
+            "multi_ecosystem_group": None,
+            "errors": [],
+            "pull_requests": [],
         }
 
     def get(self, path: str) -> dict:
@@ -64,8 +75,13 @@ class FixtureApi:
         return self.request("POST", path, payload, token=token)
 
     def request(
-        self, method: str, path: str, payload: dict | None = None,
-        *, token: str | None = None, api_version: str | None = None,
+        self,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        *,
+        token: str | None = None,
+        api_version: str | None = None,
     ) -> dict:
         self.calls.append((method, path, payload, token, api_version))
         assert token == "fixture-owner"
@@ -74,8 +90,10 @@ class FixtureApi:
         if path == "/issues/17/comments":
             assert payload is not None
             item = {
-                "id": len(self.comments) + 1, "body": payload["body"],
-                "user": dict(self.owner), "performed_via_github_app": None,
+                "id": len(self.comments) + 1,
+                "body": payload["body"],
+                "user": dict(self.owner),
+                "performed_via_github_app": None,
                 "created_at": NOW.isoformat(),
             }
             self.comments.append(item)
@@ -113,7 +131,9 @@ def test_native_pip_submits_once_and_monitors_canonical_job() -> None:
     assert invoke(api)
     assert len(update_writes(api)) == 1
     assert update_writes(api)[0][2] == {
-        "package_ecosystem": "pip", "directory": "/", "target_branch": "main",
+        "package_ecosystem": "pip",
+        "directory": "/",
+        "target_branch": "main",
     }
     assert len(api.comments) == 1
     assert json.loads(api.comments[0]["body"].splitlines()[1])["jobId"] == 901
@@ -132,10 +152,14 @@ def test_native_pip_submits_once_and_monitors_canonical_job() -> None:
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("job_id", True), ("update_config_id", 0),
-        ("package_ecosystem", "github-actions"), ("directories", ["/other"]),
-        ("target_branch", "feature"), ("status", "unknown"),
-        ("multi_ecosystem_group", "mixed"), ("pull_requests", [True]),
+        ("job_id", True),
+        ("update_config_id", 0),
+        ("package_ecosystem", "github-actions"),
+        ("directories", ["/other"]),
+        ("target_branch", "feature"),
+        ("status", "unknown"),
+        ("multi_ecosystem_group", "mixed"),
+        ("pull_requests", [True]),
     ],
 )
 def test_native_pip_refuses_misbound_job(field: str, value: object) -> None:
@@ -234,8 +258,13 @@ def test_native_pip_refuses_duplicates_and_forged_receipt_subject() -> None:
 
 @pytest.mark.parametrize(
     "paths",
-    [[], ["../pyproject.toml"], ["/pyproject.toml"], ["a//pyproject.toml"],
-     ["a/pyproject.toml", "b/pyproject.toml"]],
+    [
+        [],
+        ["../pyproject.toml"],
+        ["/pyproject.toml"],
+        ["a//pyproject.toml"],
+        ["a/pyproject.toml", "b/pyproject.toml"],
+    ],
 )
 def test_native_pip_selector_rejects_ambiguous_manifest_authority(paths: list) -> None:
     with pytest.raises(gov.GovernanceError):
@@ -243,9 +272,12 @@ def test_native_pip_selector_rejects_ambiguous_manifest_authority(paths: list) -
 
 
 def test_native_pip_selector_derives_nested_directory() -> None:
-    selected = gov._native_pip_update_selector({
-        **CONFIG, "pipManifestPaths": ["services/evals/pyproject.toml"],
-    })
+    selected = gov._native_pip_update_selector(
+        {
+            **CONFIG,
+            "pipManifestPaths": ["services/evals/pyproject.toml"],
+        }
+    )
     assert selected["directory"] == "/services/evals"
 
 
@@ -253,6 +285,7 @@ def test_native_pip_api_version_is_scoped_to_update_endpoint() -> None:
     class Response(io.BytesIO):
         def __enter__(self) -> Response:
             return self
+
         def __exit__(self, *args: object) -> None:
             self.close()
 
@@ -260,7 +293,9 @@ def test_native_pip_api_version_is_scoped_to_update_endpoint() -> None:
     response = Response(b'{"job_id":901}')
     with patch.object(gov.urllib.request, "urlopen", return_value=response) as send:
         client.request(
-            "POST", "/dependabot/updates", {"package_ecosystem": "pip"},
+            "POST",
+            "/dependabot/updates",
+            {"package_ecosystem": "pip"},
             api_version="2026-03-10",
         )
         request = send.call_args.args[0]
