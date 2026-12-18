@@ -1350,6 +1350,40 @@ def _native_pip_update_selector(config: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def _native_directory_identity(value: Any) -> str | None:
+    """Canonicalize harmless dot separators, never traversal or alternate roots."""
+    if (
+        not isinstance(value, str) or not value.startswith("/") or value.startswith("//")
+        or "\\" in value or "\x00" in value or ".." in value.split("/")
+    ):
+        return None
+    return str(PurePosixPath(value))
+
+
+def _native_job_diagnostic(job: Any) -> str:
+    """Bounded structural evidence only; never log credentials or raw API errors."""
+    if not isinstance(job, dict):
+        return json.dumps({"responseType": type(job).__name__}, sort_keys=True)
+    summary: dict[str, Any] = {}
+    for field in ("job_id", "update_config_id", "status", "package_ecosystem", "target_branch"):
+        value = job.get(field)
+        summary[field] = value[:160] if isinstance(value, str) else (
+            value if type(value) in {int, bool, type(None)} else type(value).__name__
+        )
+    directories = job.get("directories")
+    summary["directories"] = (
+        [str(item)[:160] for item in directories[:8]]
+        if isinstance(directories, list) else type(directories).__name__
+    )
+    for field in ("errors", "pull_requests"):
+        value = job.get(field)
+        summary[field] = {
+            "type": type(value).__name__,
+            "count": len(value) if isinstance(value, list) else None,
+        }
+    return json.dumps(summary, sort_keys=True)
+
+
 def _request_native_pip_update(
     api: GitHubApi,
     pr: dict[str, Any],
@@ -1471,7 +1505,9 @@ def _request_native_pip_update(
             or type(job.get("update_config_id")) is not int
             or job["update_config_id"] < 1
             or job.get("package_ecosystem") != selector["package_ecosystem"]
-            or job.get("directories") != [selector["directory"]]
+            or not isinstance(job.get("directories"), list)
+            or len(job["directories"]) != 1
+            or _native_directory_identity(job["directories"][0]) != selector["directory"]
             or job.get("target_branch") != selector["target_branch"]
             or job.get("multi_ecosystem_group") is not None
             or job.get("status")
@@ -1480,7 +1516,9 @@ def _request_native_pip_update(
             or not isinstance(job.get("pull_requests"), list)
             or any(type(item) is not int or item < 1 for item in job["pull_requests"])
         ):
-            raise GovernanceError("native pip job identity or selector is invalid")
+            raise GovernanceError(
+                "native pip job identity or selector is invalid: " + _native_job_diagnostic(job)
+            )
         return job
 
     if record["state"] == "intent":
@@ -1491,22 +1529,23 @@ def _request_native_pip_update(
         if not fresh and age() >= timedelta(seconds=30):
             raise GovernanceError("native pip publication uncertain outside coalescing window")
         current_subject()
-        job = validate_job(
-            api.request(
-                "POST",
-                "/dependabot/updates",
-                selector,
-                token=owner_token,
-                api_version="2026-03-10",
-            )
+        response = api.request(
+            "POST", "/dependabot/updates", selector,
+            token=owner_token, api_version="2026-03-10",
         )
-        record = {**record, "state": "submitted", "jobId": job["job_id"]}
+        print("NATIVE_PIP_JOB_RESPONSE " + _native_job_diagnostic(response))
+        job_id = response.get("job_id") if isinstance(response, dict) else None
+        if type(job_id) is not int or job_id < 1:
+            raise GovernanceError("native pip job identity or selector is invalid: "
+                                  + _native_job_diagnostic(response))
+        # Persist the observation handle before validating all response fields.
+        # A refused selector still grants only GET observation, never a second POST.
+        record = {**record, "state": "submitted", "jobId": job_id}
         api.request(
-            "PATCH",
-            f"/issues/comments/{receipt['id']}",
-            {"body": render(record)},
-            token=owner_token,
+            "PATCH", f"/issues/comments/{receipt['id']}",
+            {"body": render(record)}, token=owner_token,
         )
+        job = validate_job(response)
     else:
         job_id = record["jobId"]
         if type(job_id) is not int or job_id < 1:
@@ -1763,6 +1802,97 @@ def _ensure_owner_review_and_approval(
         raise GovernanceError(f"PR #{number} does not have the required exact-head owner approval")
 
 
+def _recover_late_native_codeql(
+    api: GitHubApi, pr: dict[str, Any], config: dict[str, Any]
+) -> bool:
+    """Rerun only an expired proof-wait after independently verifying proof now exists."""
+    from dependency_recovery import _fetch_job_logs, extract_step_log_window, load_recovery_config
+    from verify_native_pr_codeql import Blocked, GitHubRead, verify_live
+
+    head_sha = require_sha((pr.get("head") or {}).get("sha"), "late-proof head")
+    number = pr["number"]
+    query = urllib.parse.urlencode({"event": "pull_request", "head_sha": head_sha})
+    runs = api.list_all(f"/actions/runs?{query}", max_pages=3)
+    candidates = [
+        row for row in runs
+        if row.get("name") == "ci" and row.get("path") == ".github/workflows/ci.yml"
+        and row.get("event") == "pull_request" and row.get("head_sha") == head_sha
+        and type(row.get("id")) is int and row["id"] > 0
+    ]
+    if not candidates:
+        return False
+    run = max(candidates, key=lambda row: row["id"])
+    recovery = load_recovery_config()
+    attempt = run.get("run_attempt")
+    if (
+        not recovery["enabled"] or type(attempt) is not int
+        or not 1 <= attempt < recovery["maxRunAttempts"]
+        or run.get("status") != "completed" or run.get("conclusion") != "failure"
+        or run.get("head_branch") != (pr.get("head") or {}).get("ref")
+        or (run.get("head_repository") or {}).get("full_name") != api.repository
+    ):
+        return False
+    permitted = {
+        (BOT_LOGIN, BOT_USER_ID),
+        (config["ownerApprovalLogin"], config["ownerApprovalUserId"]),
+    }
+    for field in ("actor", "triggering_actor"):
+        actor = run.get(field) or {}
+        if (actor.get("login"), actor.get("id")) not in permitted:
+            return False
+    try:
+        subject = assess(api, pr, config, require_checks=False)
+    except PolicyBlock:
+        return False
+    jobs = api.list_all(f"/actions/runs/{run['id']}/jobs?filter=latest", max_pages=3)
+    if any(row.get("status") != "completed" for row in jobs):
+        return False
+    failed = [row for row in jobs if row.get("conclusion") == "failure"]
+    if (
+        len(failed) != 1 or failed[0].get("name") != "Package integrity"
+        or any(row.get("conclusion") not in {"success", "skipped", "neutral", "failure"}
+               for row in jobs)
+    ):
+        return False
+    job = failed[0]
+    steps = [row for row in job.get("steps") or [] if row.get("conclusion") == "failure"]
+    if (len(steps) != 1
+            or steps[0].get("name") != "Require authentic native CodeQL success on live PR head"
+            or type(job.get("id")) is not int or job["id"] < 1):
+        return False
+    window = extract_step_log_window(_fetch_job_logs(api, job["id"]), steps[0])
+    expected = (
+        "BLOCKED: required native CodeQL qualification: native CodeQL BLOCKED after bounded wait: "
+        "no genuine native PR-head CodeQL evidence yet"
+    )
+    if window is None or sum(line.endswith(expected) for line in window.splitlines()) != 1:
+        return False
+    owner_token = _verified_owner_token(api, config)
+    reader = GitHubRead(api.repository, owner_token)
+    try:
+        verify_live(reader, repository=api.repository, pr_number=number, head_sha=head_sha)
+    except Blocked:
+        return False
+    # Rebind source semantics/current-main and the canonical latest run before
+    # the one safe mutation. No failed test/security result becomes eligible.
+    rebound = assess(api, api.get(f"/pulls/{number}"), config, require_checks=False)
+    if rebound != subject:
+        raise GovernanceError("source changed before late native CodeQL recovery")
+    live_run = api.get(f"/actions/runs/{run['id']}")
+    if any(live_run.get(key) != run.get(key) for key in (
+        "id", "head_sha", "head_branch", "path", "event", "run_attempt", "status", "conclusion"
+    )):
+        raise GovernanceError("workflow attempt changed before late native CodeQL recovery")
+    verify_live(reader, repository=api.repository, pr_number=number, head_sha=head_sha)
+    api.post(f"/actions/jobs/{job['id']}/rerun")
+    print(json.dumps({
+        "pr": number, "head": head_sha, "jobId": job["id"],
+        "decision": "late-native-codeql-package-gate-rerun",
+        "runId": run["id"], "priorAttempt": attempt,
+    }, sort_keys=True))
+    return True
+
+
 def reconcile(config: dict[str, Any], *, allow_merge: bool) -> int:
     repository = os.environ.get("GITHUB_REPOSITORY", "")
     if repository != config["repository"]:
@@ -1781,7 +1911,12 @@ def reconcile(config: dict[str, Any], *, allow_merge: bool) -> int:
             if _request_stale_dependabot_refresh(api, pr, config):
                 print(json.dumps({"pr": number, "decision": "refresh-requested"}, sort_keys=True))
                 continue
-            subject = assess(api, pr, config, require_checks=True)
+            try:
+                subject = assess(api, pr, config, require_checks=True)
+            except PolicyBlock as blocked:
+                if "Package integrity" in str(blocked) and _recover_late_native_codeql(api, pr, config):
+                    continue
+                raise
             eligible += 1
             print(json.dumps({"pr": number, "decision": "eligible", **subject}, sort_keys=True))
             if config["ownerApprovalRequired"]:
