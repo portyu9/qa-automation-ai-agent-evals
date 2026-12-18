@@ -14,7 +14,7 @@ import urllib.parse
 import urllib.request
 from collections import Counter
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -270,7 +270,13 @@ class GitHubApi:
         *,
         token: str | None = None,
         max_bytes: int = MAX_RESPONSE_BYTES,
+        api_version: str | None = None,
     ) -> bytes:
+        if api_version is not None and (
+            api_version != "2026-03-10"
+            or re.fullmatch(r"/dependabot/updates(?:/[1-9][0-9]*)?", path) is None
+        ):
+            raise GovernanceError("native API version override is outside Dependabot updates")
         if path == f"{API_ROOT}/user":
             url = path
         elif path.startswith("/") and ".." not in path:
@@ -287,7 +293,7 @@ class GitHubApi:
             headers={
                 "Accept": "application/vnd.github+json",
                 "Authorization": f"Bearer {token or self.token}",
-                "X-GitHub-Api-Version": API_VERSION,
+                "X-GitHub-Api-Version": api_version or API_VERSION,
                 "User-Agent": "dependabot-governance",
                 **({"Content-Type": "application/json"} if data is not None else {}),
             },
@@ -326,8 +332,10 @@ class GitHubApi:
         payload: dict[str, Any] | None = None,
         *,
         token: str | None = None,
+        api_version: str | None = None,
     ) -> Any:
-        raw = self._urlopen(method, path, payload, token=token)
+        options = {"api_version": api_version} if api_version is not None else {}
+        raw = self._urlopen(method, path, payload, token=token, **options)
         if not raw:
             return None
         try:
@@ -1318,6 +1326,226 @@ def _next_native_refresh_action(
     return "recreate" if (now - issued).total_seconds() >= threshold else None
 
 
+def _native_pip_update_selector(config: dict[str, Any]) -> dict[str, str]:
+    paths = config.get("pipManifestPaths")
+    if not isinstance(paths, list) or not paths:
+        raise GovernanceError("native pip update requires accepted manifest paths")
+    directories: set[str] = set()
+    for path in paths:
+        if (
+            not isinstance(path, str)
+            or path.startswith("/")
+            or "\\" in path
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+        ):
+            raise GovernanceError("native pip manifest path is not canonical")
+        parent = str(PurePosixPath(path).parent)
+        directories.add("/" if parent == "." else "/" + parent)
+    if len(directories) != 1:
+        raise GovernanceError("native pip update requires one unambiguous manifest directory")
+    return {
+        "package_ecosystem": "pip",
+        "directory": directories.pop(),
+        "target_branch": config["baseBranch"],
+    }
+
+
+def _request_native_pip_update(
+    api: GitHubApi,
+    pr: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    live_sha: str,
+    observed_at: datetime | None = None,
+) -> bool:
+    """Observe native job identity without rewriting, generating locks or approving."""
+    number = pr["number"]
+    head_sha = require_sha((pr.get("head") or {}).get("sha"), "native pip head")
+    base_sha = require_sha((pr.get("base") or {}).get("sha"), "native pip original base")
+    require_sha(live_sha, "native pip accepted main")
+    now = observed_at if observed_at is not None else datetime.now(UTC)
+    if now.tzinfo is None:
+        raise GovernanceError("native pip observation clock must be timezone-aware")
+    selector = _native_pip_update_selector(config)
+    owner_token = _verified_owner_token(api, config)
+
+    def current_subject() -> None:
+        current = api.get(f"/pulls/{number}")
+        if (
+            current.get("number") != number
+            or current.get("state") != "open"
+            or current.get("draft") is not False
+            or (current.get("user") or {}).get("login") != BOT_LOGIN
+            or (current.get("user") or {}).get("id") != BOT_USER_ID
+            or (current.get("head") or {}).get("sha") != head_sha
+            or (current.get("base") or {}).get("sha") != base_sha
+            or (current.get("base") or {}).get("ref") != config["baseBranch"]
+            or ((current.get("head") or {}).get("repo") or {}).get("full_name") != api.repository
+            or ((current.get("base") or {}).get("repo") or {}).get("full_name") != api.repository
+            or _labels(current) & set(config["manualReviewLabels"])
+            or _live_main_sha(api, config) != live_sha
+        ):
+            raise GovernanceError("native pip source or accepted main changed before publication")
+        validate_commits(api, number, config)
+        files = changed_files(api, number, config)
+        validate_change_semantics(api, files, base_sha, head_sha, config, current)
+
+    def authentic(item: dict[str, Any]) -> bool:
+        actor = item.get("user") or {}
+        return (
+            actor.get("login") == config["ownerApprovalLogin"]
+            and actor.get("id") == config["ownerApprovalUserId"]
+            and "performed_via_github_app" in item
+            and item["performed_via_github_app"] is None
+        )
+
+    marker = f"<!-- dependency-governance:native-pip-update:v1:{head_sha} -->"
+    note = "Native job transport only; replacement source requires all signature, lock, CI, security and owner gates."
+
+    def render(record: dict[str, Any]) -> str:
+        return marker + "\n" + json.dumps(record, sort_keys=True) + "\n" + note
+
+    current_subject()
+    comments = api.list_all(f"/issues/{number}/comments", max_pages=config["maxPaginationPages"])
+    matches = [
+        row
+        for row in comments
+        if authentic(row) and marker in str(row.get("body") or "").splitlines()
+    ]
+    if len(matches) > 1:
+        raise GovernanceError("duplicate authenticated native pip job receipts")
+    fresh = not matches
+    if fresh:
+        record = {
+            "schemaVersion": 1,
+            "head": head_sha,
+            "acceptedMain": live_sha,
+            "request": selector,
+            "state": "intent",
+            "jobId": None,
+        }
+        current_subject()
+        receipt = api.post(
+            f"/issues/{number}/comments", {"body": render(record)}, token=owner_token
+        )
+        if not isinstance(receipt, dict) or not authentic(receipt):
+            raise GovernanceError("native pip intent owner identity is invalid")
+    else:
+        receipt = matches[0]
+        parts = str(receipt.get("body") or "").splitlines()
+        if len(parts) != 3 or parts[0] != marker or parts[2] != note:
+            raise GovernanceError("native pip job receipt is malformed")
+        try:
+            record = json.loads(parts[1])
+        except (ValueError, TypeError) as exc:
+            raise GovernanceError("native pip job receipt is invalid JSON") from exc
+        if (
+            not isinstance(record, dict)
+            or set(record) != {"schemaVersion", "head", "acceptedMain", "request", "state", "jobId"}
+            or type(record.get("schemaVersion")) is not int
+            or record["schemaVersion"] != 1
+            or record.get("head") != head_sha
+            or record.get("request") != selector
+            or not isinstance(record.get("acceptedMain"), str)
+            or SHA.fullmatch(record["acceptedMain"]) is None
+            or record.get("state") not in {"intent", "submitted"}
+        ):
+            raise GovernanceError("native pip job receipt subject is invalid")
+    if type(receipt.get("id")) is not int or receipt["id"] < 1:
+        raise GovernanceError("native pip receipt ID is invalid")
+
+    def age() -> timedelta:
+        try:
+            issued = _parse_time(receipt.get("created_at"))
+        except PolicyBlock as exc:
+            raise GovernanceError("native pip receipt timestamp is invalid") from exc
+        if issued > now:
+            raise GovernanceError("native pip receipt timestamp is in the future")
+        return now - issued
+
+    def validate_job(job: Any) -> dict[str, Any]:
+        if (
+            not isinstance(job, dict)
+            or type(job.get("job_id")) is not int
+            or job["job_id"] < 1
+            or type(job.get("update_config_id")) is not int
+            or job["update_config_id"] < 1
+            or job.get("package_ecosystem") != selector["package_ecosystem"]
+            or job.get("directories") != [selector["directory"]]
+            or job.get("target_branch") != selector["target_branch"]
+            or job.get("multi_ecosystem_group") is not None
+            or job.get("status")
+            not in {"queued", "running", "in_progress", "completed", "failed", "cancelled"}
+            or not isinstance(job.get("errors"), list)
+            or not isinstance(job.get("pull_requests"), list)
+            or any(type(item) is not int or item < 1 for item in job["pull_requests"])
+        ):
+            raise GovernanceError("native pip job identity or selector is invalid")
+        return job
+
+    if record["state"] == "intent":
+        if record["jobId"] is not None:
+            raise GovernanceError("native pip intent unexpectedly contains a job")
+        # GitHub coalesces jobs started within one minute; leave network headroom
+        # and never replay a later ambiguous mutation after a partial write.
+        if not fresh and age() >= timedelta(seconds=30):
+            raise GovernanceError("native pip publication uncertain outside coalescing window")
+        current_subject()
+        job = validate_job(
+            api.request(
+                "POST",
+                "/dependabot/updates",
+                selector,
+                token=owner_token,
+                api_version="2026-03-10",
+            )
+        )
+        record = {**record, "state": "submitted", "jobId": job["job_id"]}
+        api.request(
+            "PATCH",
+            f"/issues/comments/{receipt['id']}",
+            {"body": render(record)},
+            token=owner_token,
+        )
+    else:
+        job_id = record["jobId"]
+        if type(job_id) is not int or job_id < 1:
+            raise GovernanceError("native pip receipt job ID is invalid")
+        job = validate_job(
+            api.request(
+                "GET",
+                f"/dependabot/updates/{job_id}",
+                token=owner_token,
+                api_version="2026-03-10",
+            )
+        )
+        if job["job_id"] != job_id:
+            raise GovernanceError("native pip monitor returned another job")
+    print(
+        json.dumps(
+            {
+                "decision": "native-pip-update-observed",
+                "pr": number,
+                "head": head_sha,
+                "jobId": job["job_id"],
+                "status": job["status"],
+                "request": selector,
+                "pullRequests": job["pull_requests"],
+            },
+            sort_keys=True,
+        )
+    )
+    if job["errors"] or job["status"] in {"failed", "cancelled"}:
+        raise GovernanceError("native pip update job failed; no write replay or merge authorized")
+    if job["status"] == "completed":
+        current = api.get(f"/pulls/{number}")
+        if current.get("state") == "open" and (current.get("head") or {}).get("sha") == head_sha:
+            raise GovernanceError("native pip update completed without refreshing the stale source")
+    elif not fresh and age() >= timedelta(minutes=config["nativeRefreshEscalationMinutes"]):
+        raise GovernanceError("native pip job exceeded its bounded observation lease")
+    return True
+
+
 def _request_stale_dependabot_refresh(
     api: GitHubApi, pr: dict[str, Any], config: dict[str, Any]
 ) -> bool:
@@ -1359,6 +1587,9 @@ def _request_stale_dependabot_refresh(
         raise PolicyBlock("Dependabot base changed before owner-authenticated refresh")
     if _live_main_sha(api, config) != live_sha:
         raise PolicyBlock("main changed before owner-authenticated refresh; retry reconciliation")
+
+    if str(head.get("ref") or "").startswith("dependabot/pip/"):
+        return _request_native_pip_update(api, fresh, config, live_sha=live_sha)
 
     owner_token = _verified_owner_token(api, config)
     comments = api.list_all(f"/issues/{number}/comments", max_pages=config["maxPaginationPages"])
