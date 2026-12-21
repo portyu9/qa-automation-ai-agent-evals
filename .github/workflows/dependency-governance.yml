@@ -19,6 +19,8 @@ on:
       - '.github/scripts/validate_codeql_sarif.py'
       - '.github/scripts/validate_codeql_sarif_selfcheck.py'
       - '.github/scripts/validate_security_stack.py'
+      - '.github/scripts/validate_controller_queues.py'
+      - '.github/scripts/validate_scanner_updates.py'
       - '.github/scripts/validate_workflow_graph.py'
       - '.github/scripts/verify_required_codeql.py'
       - '.github/scripts/release_candidate.py'
@@ -66,6 +68,7 @@ permissions:
 concurrency:
   group: dependency-governance-${{ github.event_name == 'pull_request' && github.event.pull_request.head.ref || 'reconcile' }}
   cancel-in-progress: false
+  queue: max
 
 env:
   GOVERNANCE_CONFIG: .github/dependency-governance.json
@@ -101,6 +104,8 @@ jobs:
           .github/scripts/validate_codeql_sarif.py
           .github/scripts/validate_codeql_sarif_selfcheck.py
           .github/scripts/validate_security_stack.py
+          .github/scripts/validate_controller_queues.py
+          .github/scripts/validate_scanner_updates.py
           .github/scripts/validate_workflow_graph.py
           .github/scripts/verify_required_codeql.py
           .github/scripts/audit_live_repo_controls.py
@@ -118,6 +123,7 @@ jobs:
           python .github/scripts/dependency_recovery_selfcheck.py
           python .github/scripts/validate_codeql_sarif_selfcheck.py
           python .github/scripts/validate_security_stack.py
+          python .github/scripts/validate_scanner_updates.py
           python .github/scripts/verify_required_codeql.py --self-test
           python .github/scripts/verify_codeql_pr_publication.py --self-test
           python .github/scripts/verify_native_pr_codeql.py --self-test

@@ -90,7 +90,9 @@
     ".github/workflows/codeql-pr-publisher.yml",
     ".github/workflows/security-scorecard.yml",
     ".github/workflows/security.yml",
-    "requirements/locks"
+    "requirements/locks",
+    ".github/scripts/validate_controller_queues.py",
+    ".github/scripts/validate_scanner_updates.py"
   ],
   "statusCommentMarker": "<!-- dependency-governance:v1 -->",
   "maxPaginationPages": 10,

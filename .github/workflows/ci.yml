@@ -92,6 +92,12 @@ jobs:
         run: python .github/scripts/classify_scorecard_sarif.py --self-test
       - name: Install exact hash-checked semantic parser tools
         run: python -m pip install --disable-pip-version-check --require-hashes -r requirements/locks/core-py311.txt
+      - name: Self-test queued controller and exact lint boundaries
+        run: python .github/scripts/validate_controller_queues.py --self-test
+      - name: Validate queued controllers and exact lint compatibility
+        run: python .github/scripts/validate_controller_queues.py
+      - name: Validate protected scanner currency and calendar discovery
+        run: python .github/scripts/validate_scanner_updates.py
       - name: Self-test semantic workflow graph validator
         run: python .github/scripts/validate_workflow_graph.py --self-test
       - name: Validate semantic workflow graph
@@ -148,7 +154,7 @@ jobs:
           mkdir -p "$install_dir"
           tar -xzf "$archive" -C "$install_dir"
           "$install_dir/actionlint" -version
-          "$install_dir/actionlint" -color
+          "$install_dir/actionlint" -color -ignore '^unexpected key "queue" for "concurrency" section[.] expected one of "cancel-in-progress", "group"$'
       - name: Audit GitHub Actions with pinned zizmor
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:

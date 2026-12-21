@@ -29,6 +29,8 @@ jobs:
 
       - name: Validate mandatory security scanner stack
         run: python .github/scripts/validate_security_stack.py
+      - name: Validate protected scanner currency and calendar discovery
+        run: python .github/scripts/validate_scanner_updates.py
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
