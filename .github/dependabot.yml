@@ -26,12 +26,14 @@ updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "09:00"
+      interval: "cron"
+      cronjob: "0 9 * * *"
       timezone: "America/New_York"
+    # Preserve ordinary stabilization without delaying reviewed scanner security fixes.
     cooldown:
       default-days: 7
+      exclude:
+        - "github/codeql-action/*"
     rebase-strategy: "auto"
     open-pull-requests-limit: 5
     groups:

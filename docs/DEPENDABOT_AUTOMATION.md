@@ -23,3 +23,11 @@ Tests, mutation scores, OpenAI/MCP behavioral lanes, package verification, secur
 A tracked-source inventory contract also fails closed if a first-party code language appears without scanner coverage. Today the repository's first-party executable stack is Python plus GitHub Actions, so the required CodeQL mapping is exactly `python,actions`; adding another recognized code language requires extending the scanner contract in the same change.
 
 The owner token must authenticate `portyu9` (numeric user ID `35150859`) and be repository-scoped with only the permissions needed to comment on issues/pull requests and submit pull-request reviews. It is not used for repository contents writes, Actions reruns, or merges; those remain on the repository workflow token and existing exact-head governance path.
+
+## Calendar-day scanner discovery and protected producer upgrades
+
+GitHub Actions discovery runs every calendar day at 09:00 America/New_York using an explicit cron schedule. Ordinary Actions retain the existing seven-day stabilization period. Only `github/codeql-action/*` is excluded from that cooldown so a scanner security release can enter qualification promptly. The exclusion is not merge authorization: canonical signed native provenance, immutable upstream release proof, trusted SARIF publication, all required checks, distinct owner approval and exact-head merge protection remain mandatory.
+
+The pip schedule, seven-day pip cooldown, grouping, compatibility boundaries and four-interpreter lock publication are unchanged. Changes to the protected CodeQL producer must continue through the accepted signed native action-pin path. An owner-authored discovery-policy change does not authorize a human-authored producer patch, a synthetic bot identity or weaker publication verification.
+
+This discovery stage does not itself certify a new scanner runtime, add retained controller queues or restore native Dependency Review access. Those outcomes require their own accepted source and successful actual-main evidence. Native comparison access remains independently tracked in issue #440. See [ADR 0102](adr/0102-calendar-day-scanner-discovery.md).
