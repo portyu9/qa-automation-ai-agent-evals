@@ -92,6 +92,12 @@ jobs:
         run: python .github/scripts/classify_scorecard_sarif.py --self-test
       - name: Install exact hash-checked semantic parser tools
         run: python -m pip install --disable-pip-version-check --require-hashes -r requirements/locks/core-py311.txt
+      - name: Self-test queued controller and exact lint boundaries
+        run: python .github/scripts/validate_controller_queues.py --self-test
+      - name: Validate queued controllers and exact lint compatibility
+        run: python .github/scripts/validate_controller_queues.py
+      - name: Validate protected scanner currency and calendar discovery
+        run: python .github/scripts/validate_scanner_updates.py
       - name: Self-test semantic workflow graph validator
         run: python .github/scripts/validate_workflow_graph.py --self-test
       - name: Validate semantic workflow graph
@@ -148,7 +154,1314 @@ jobs:
           mkdir -p "$install_dir"
           tar -xzf "$archive" -C "$install_dir"
           "$install_dir/actionlint" -version
-          "$install_dir/actionlint" -color
+          "$install_dir/actionlint" -color -ignore '^unexpected key "queue" for "concurrency" section[.] expected one of "cancel-in-progress", "group"      - name: Audit GitHub Actions with pinned zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: "1.30.1"
+          online-audits: "false"
+          advanced-security: "false"
+          annotations: "true"
+          persona: "regular"
+          min-severity: "medium"
+          min-confidence: "medium"
+
+  dependency-review:
+    name: Dependency review
+    needs: policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      review_state: ${{ steps.classify.outputs.state }}
+    steps:
+      - name: Verify dependency-graph precondition
+        id: dependency_graph
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MERGE_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          response="$RUNNER_TEMP/dependency-review-capability.json"
+          status="$(
+            curl --silent --show-error --location \
+              --output "$response" \
+              --write-out '%{http_code}' \
+              --header "Accept: application/vnd.github+json" \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header "X-GitHub-Api-Version: 2026-03-10" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/dependency-graph/compare/$BASE_SHA...$MERGE_SHA"
+          )"
+          case "$status" in
+            200)
+              echo "state=available" >> "$GITHUB_OUTPUT"
+              ;;
+            403|404)
+              echo "state=blocked-admin-prerequisite" >> "$GITHUB_OUTPUT"
+              echo "::warning::Dependency review BLOCKED (HTTP $status): native dependency comparison unavailable. HTTP 403/404 alone cannot establish whether graph configuration, token authorization or feature entitlement is responsible; active issue #440."
+              ;;
+            *)
+              cat "$response" >&2 || true
+              echo "::error::dependency-review precondition probe returned HTTP $status"
+              exit 1
+              ;;
+          esac
+      - name: Review dependency changes
+        id: review
+        if: github.event_name == 'pull_request' && steps.dependency_graph.outputs.state == 'available'
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: "moderate"
+          vulnerability-check: "true"
+          license-check: "false"
+          warn-only: "false"
+      - name: Record blocked repository prerequisite
+        if: github.event_name == 'pull_request' && steps.dependency_graph.outputs.state == 'blocked-admin-prerequisite'
+        run: |
+          echo "Dependency review is BLOCKED, not PASS or FAIL: native dependency comparison did not run. HTTP 403/404 cause is unverified; see active issue #440."
+      - name: Record non-PR applicability
+        if: github.event_name != 'pull_request'
+        run: echo "Dependency review is PR-delta authority; no dependency delta exists for this event."
+      - name: Classify dependency review state
+        id: classify
+        if: always()
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GRAPH_STATE: ${{ steps.dependency_graph.outputs.state }}
+          REVIEW_OUTCOME: ${{ steps.review.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "state=not-applicable" >> "$GITHUB_OUTPUT"
+          elif [[ "$GRAPH_STATE" == "available" && "$REVIEW_OUTCOME" == "success" ]]; then
+            echo "state=passed" >> "$GITHUB_OUTPUT"
+          elif [[ "$GRAPH_STATE" == "available" ]]; then
+            echo "state=failed" >> "$GITHUB_OUTPUT"
+          elif [[ "$GRAPH_STATE" == "blocked-admin-prerequisite" ]]; then
+            echo "state=blocked-admin-prerequisite" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::dependency-review state cannot be classified safely"
+            exit 1
+          fi
+
+  quality:
+    name: Quality / Python ${{ matrix.python-version }}
+    needs: policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.14"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install exact hash-checked core profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          python_version="${{ matrix.python-version }}"
+          lock_suffix="${python_version/./}"
+          python -m pip install --disable-pip-version-check --require-hashes             -r "requirements/locks/core-py${lock_suffix}.txt"
+          python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
+      - name: Dependency consistency
+        run: python -m pip check
+      - name: Ruff
+        run: ruff check .
+      - name: Ruff format
+        run: ruff format --check --diff .
+      - name: Mypy
+        run: mypy
+      - name: Tests and trust-class coverage gates
+        run: |
+          pytest --cov=agent_evals --cov-branch --cov-report=term-missing --cov-report=json:coverage-core.json --junitxml="junit-core-${{ matrix.python-version }}.xml"
+          coverage report --fail-under=90
+          python .github/scripts/check_coverage_policy.py             --coverage coverage-core.json             --profile core-trust
+      - name: Bandit
+        run: bandit -q -r src
+      - name: Dependency audit
+        run: pip-audit
+      - name: Retain JUnit and coverage history
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quality-history-${{ matrix.python-version }}-${{ github.run_id }}
+          path: |
+            coverage-core.json
+            junit-core-${{ matrix.python-version }}.xml
+          if-no-files-found: error
+          retention-days: 30
+
+  compatibility:
+    name: Compatibility / ${{ matrix.profile }} / ${{ matrix.boundary }} / Python ${{ matrix.python-version }}
+    needs: policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: core
+            boundary: minimum
+            python-version: "3.11"
+            lock: requirements/compatibility/core-minimum-py311.txt
+          - profile: core
+            boundary: latest
+            python-version: "3.14"
+            lock: requirements/compatibility/core-latest-py314.txt
+          - profile: mcp
+            boundary: minimum
+            python-version: "3.11"
+            lock: requirements/compatibility/mcp-minimum-py311.txt
+          - profile: mcp
+            boundary: latest
+            python-version: "3.14"
+            lock: requirements/compatibility/mcp-latest-py314.txt
+          - profile: openai-mcp
+            boundary: minimum
+            python-version: "3.11"
+            lock: requirements/compatibility/openai-mcp-minimum-py311.txt
+          - profile: openai-mcp
+            boundary: latest
+            python-version: "3.14"
+            lock: requirements/compatibility/openai-mcp-latest-py314.txt
+    steps:
+      - name: Checkout exact compatibility subject
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up boundary Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Require the lock artifact-selection platform
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_OS" == "Linux" ]]
+          [[ "$RUNNER_ARCH" == "X64" ]]
+      - name: Install exact hash-checked compatibility profile
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r "${{ matrix.lock }}"
+          python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
+      - name: Require a consistent installed dependency graph
+        run: python -m pip check
+      - name: Exercise deterministic boundary contract
+        env:
+          PROFILE: ${{ matrix.profile }}
+          OPENAI_AGENTS_DISABLE_TRACING: "1"
+          OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA: "0"
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$PROFILE" in
+            core)
+              pytest
+              ;;
+            mcp)
+              pytest -m "mcp or mcp_remote or mcp_oauth" tests/integration/test_mcp_*.py
+              ;;
+            openai-mcp)
+              pytest -m openai tests/integration/test_openai_*.py
+              ;;
+            *)
+              echo "::error::unsupported compatibility profile: $PROFILE"
+              exit 1
+              ;;
+          esac
+
+  mutation:
+    name: Mutation assurance / trust kernels
+    needs: policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install exact hash-checked core profile
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes             -r requirements/locks/core-py311.txt
+          python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
+      - name: Dependency consistency
+        run: python -m pip check
+      - name: Run fresh mutation campaign
+        run: |
+          set -uo pipefail
+          rm -rf mutants
+          set +e
+          mutmut run --max-children 2
+          mutation_exit=$?
+          set -e
+          printf '%s\n' "$mutation_exit" > mutation-run-exit-code.txt
+          mutmut export-cicd-stats
+          mutmut results > mutation-results.txt 2>&1 || true
+      - name: Enforce mutation score and completeness
+        run: python .github/scripts/check_mutation_score.py mutants/mutmut-cicd-stats.json
+      - name: Upload mutation diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-assurance-${{ github.run_id }}
+          path: |
+            mutants/mutmut-cicd-stats.json
+            mutation-results.txt
+            mutation-run-exit-code.txt
+          if-no-files-found: warn
+          retention-days: 14
+          overwrite: true
+
+  openai-adapter:
+    name: OpenAI adapter / deterministic SDK
+    needs: policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install exact hash-checked OpenAI plus MCP profile
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes             -r requirements/locks/openai-mcp-py311.txt
+          python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
+      - name: Dependency consistency
+        run: python -m pip check
+      - name: Run deterministic SDK adapter tests with optional-module coverage
+        env:
+          OPENAI_AGENTS_DISABLE_TRACING: "1"
+          OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA: "0"
+        run: |
+          pytest -m openai tests/integration/test_openai_*.py             --cov=agent_evals             --cov-branch             --cov-config=.github/coverage/optional.coveragerc             --cov-report=term-missing             --cov-report=json:coverage-openai.json
+          python .github/scripts/check_coverage_policy.py             --coverage coverage-openai.json             --profile openai
+      - name: Audit complete runtime dependency graph
+        run: pip-audit
+
+  mcp-lab:
+    name: MCP fault lab / deterministic protocol
+    needs: policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install MCP fault-lab test dependencies
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes \
+            -r requirements/locks/mcp-py311.txt
+          python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
+      - name: Run deterministic MCP protocol tests with optional-module coverage
+        run: |
+          pytest -m mcp tests/integration/test_mcp_*.py             --cov=agent_evals             --cov-branch             --cov-config=.github/coverage/optional.coveragerc             --cov-report=term-missing             --cov-report=json:coverage-mcp-lab.json
+          python .github/scripts/check_coverage_policy.py             --coverage coverage-mcp-lab.json             --profile mcp-lab
+
+  mcp-remote-auth:
+    name: MCP remote auth / loopback HTTP
+    needs: policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install MCP remote-auth test dependencies
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes \
+            -r requirements/locks/mcp-py311.txt
+          python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
+      - name: Run loopback Streamable HTTP authorization tests with coverage
+        run: |
+          pytest -m mcp_remote tests/integration/test_mcp_*.py             --cov=agent_evals             --cov-branch             --cov-config=.github/coverage/optional.coveragerc             --cov-report=term-missing             --cov-report=json:coverage-mcp-remote-auth.json
+          python .github/scripts/check_coverage_policy.py             --coverage coverage-mcp-remote-auth.json             --profile mcp-remote-auth
+
+  mcp-oauth-flow:
+    name: MCP OAuth flow / separated AS-RS
+    needs: policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install MCP OAuth-flow test dependencies
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes \
+            -r requirements/locks/mcp-py311.txt
+          python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
+      - name: Run separated authorization-server/resource-server OAuth tests with coverage
+        run: |
+          pytest -m mcp_oauth tests/integration/test_mcp_*.py             --cov=agent_evals             --cov-branch             --cov-config=.github/coverage/optional.coveragerc             --cov-report=term-missing             --cov-report=json:coverage-mcp-oauth.json
+          python .github/scripts/check_coverage_policy.py             --coverage coverage-mcp-oauth.json             --profile mcp-oauth
+
+  package:
+    name: Package build and inspection
+    needs: policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.11"
+      - name: Build reproducible package bytes from locked backend environment
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes \
+            -r requirements/locks/core-py311.txt
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$GITHUB_SHA")"
+          export SOURCE_DATE_EPOCH
+          [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]] || {
+            echo "::error::could not derive deterministic SOURCE_DATE_EPOCH from $GITHUB_SHA"
+            exit 1
+          }
+          export PYTHONHASHSEED=0
+          python -m build --no-isolation
+      - name: Inspect distributions
+        run: |
+          python - <<'PY'
+          from configparser import ConfigParser
+          from email.parser import BytesParser
+          from pathlib import Path
+          import tarfile
+          import tomllib
+          import zipfile
+
+          from packaging.specifiers import SpecifierSet
+
+          project = tomllib.loads(Path('pyproject.toml').read_text(encoding='utf-8'))['project']
+          expected_name = project['name']
+          expected_version = project['version']
+          expected_python = project['requires-python']
+          expected_extras = set(project.get('optional-dependencies', {}))
+          expected_script = project['scripts']['agent-evals']
+
+          def verify_metadata(message, *, label):
+              actual_name = message.get('Name')
+              actual_version = message.get('Version')
+              actual_python = message.get('Requires-Python')
+              if actual_name != expected_name or actual_version != expected_version:
+                  raise SystemExit(
+                      f'{label} core metadata mismatch: '
+                      f'name={actual_name!r}/{expected_name!r}, '
+                      f'version={actual_version!r}/{expected_version!r}'
+                  )
+              if actual_python is None:
+                  raise SystemExit(f'{label} metadata is missing Requires-Python')
+              if SpecifierSet(actual_python) != SpecifierSet(expected_python):
+                  raise SystemExit(
+                      f'{label} Requires-Python mismatch: '
+                      f'{actual_python!r} != {expected_python!r}'
+                  )
+              extras = set(message.get_all('Provides-Extra', []))
+              if extras != expected_extras:
+                  raise SystemExit(
+                      f'{label} optional extras mismatch: {sorted(extras)} != {sorted(expected_extras)}'
+                  )
+
+          wheels = list(Path('dist').glob('*.whl'))
+          sdists = list(Path('dist').glob('*.tar.gz'))
+          if len(wheels) != 1:
+              raise SystemExit(f'expected exactly one wheel, found {len(wheels)}')
+          if len(sdists) != 1:
+              raise SystemExit(f'expected exactly one sdist, found {len(sdists)}')
+
+          source_root = Path('src/agent_evals')
+          source_files = {
+              path
+              for path in source_root.rglob('*')
+              if path.is_file() and (path.suffix == '.py' or path.name == 'py.typed')
+          }
+          if not source_files:
+              raise SystemExit('source package inventory is unexpectedly empty')
+
+          expected_wheel = {
+              path.relative_to(source_root.parent).as_posix()
+              for path in source_files
+          }
+          with zipfile.ZipFile(wheels[0]) as archive:
+              wheel_files = set(archive.namelist())
+              metadata_paths = [name for name in wheel_files if name.endswith('.dist-info/METADATA')]
+              entrypoint_paths = [
+                  name for name in wheel_files if name.endswith('.dist-info/entry_points.txt')
+              ]
+              if len(metadata_paths) != 1:
+                  raise SystemExit(
+                      f'expected exactly one wheel METADATA file, found {len(metadata_paths)}'
+                  )
+              if len(entrypoint_paths) != 1:
+                  raise SystemExit(
+                      'expected exactly one wheel entry_points.txt file, '
+                      f'found {len(entrypoint_paths)}'
+                  )
+              verify_metadata(
+                  BytesParser().parsebytes(archive.read(metadata_paths[0])),
+                  label='wheel',
+              )
+              entrypoints = ConfigParser()
+              entrypoints.read_string(archive.read(entrypoint_paths[0]).decode('utf-8'))
+              actual_script = entrypoints.get('console_scripts', 'agent-evals', fallback=None)
+              if actual_script != expected_script:
+                  raise SystemExit(
+                      f'wheel console entry point mismatch: {actual_script!r} != {expected_script!r}'
+                  )
+              if not any(Path(name).name == 'LICENSE' for name in wheel_files):
+                  raise SystemExit('wheel is missing the declared LICENSE file')
+
+          missing_wheel = sorted(expected_wheel.difference(wheel_files))
+          if missing_wheel:
+              raise SystemExit(f'wheel is missing source package files: {missing_wheel}')
+
+          with tarfile.open(sdists[0], mode='r:gz') as archive:
+              sdist_files = {
+                  member.name
+                  for member in archive.getmembers()
+                  if member.isfile()
+              }
+              roots = {name.split('/', 1)[0] for name in sdist_files if '/' in name}
+              if len(roots) != 1:
+                  raise SystemExit(f'expected one sdist archive root, found {sorted(roots)}')
+              sdist_root = roots.pop()
+              pkg_info = f'{sdist_root}/PKG-INFO'
+              if pkg_info not in sdist_files:
+                  raise SystemExit('sdist is missing PKG-INFO')
+              pkg_info_file = archive.extractfile(pkg_info)
+              if pkg_info_file is None:
+                  raise SystemExit('could not read sdist PKG-INFO')
+              verify_metadata(BytesParser().parse(pkg_info_file), label='sdist')
+
+          expected_sdist = {f'{sdist_root}/{path.as_posix()}' for path in source_files}
+          expected_sdist.update(
+              f'{sdist_root}/{path}' for path in ('pyproject.toml', 'README.md', 'LICENSE')
+          )
+          missing_sdist = sorted(expected_sdist.difference(sdist_files))
+          if missing_sdist:
+              raise SystemExit(f'sdist is missing required files: {missing_sdist}')
+
+          print(f'{wheels[0]} contains all {len(expected_wheel)} source package files')
+          print(f'{wheels[0]} metadata, extras, entry point, and license match pyproject.toml')
+          print(f'{sdists[0]} contains all source package files and required project metadata')
+          print(f'{sdists[0]} metadata and extras match pyproject.toml')
+          PY
+      - name: Install built wheel
+        run: |
+          python -m pip install --disable-pip-version-check --no-deps dist/*.whl
+          python -c "import agent_evals; print(agent_evals.__name__)"
+          agent-evals --help >/dev/null
+          python - <<'PY'
+          import json
+          import subprocess
+          from importlib.metadata import version
+
+          expected = version('qa-automation-ai-agent-evals')
+          doctor = json.loads(subprocess.check_output(['agent-evals', 'doctor'], text=True))
+          if doctor['version'] != expected:
+              raise SystemExit(f'doctor version mismatch: {doctor["version"]!r} != {expected!r}')
+          PY
+      - name: Create retained package artifact manifest
+        run: |
+          python .github/scripts/package_artifact_manifest.py create \
+            --dist-dir dist \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit-sha "$GITHUB_SHA" \
+            --workflow "$GITHUB_WORKFLOW" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Install from built source distribution
+        run: |
+          python -m pip uninstall -y qa-automation-ai-agent-evals
+          python .github/scripts/package_artifact_manifest.py locked-sdist \
+            --dist-dir dist \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit-sha "$GITHUB_SHA" \
+            --workflow "$GITHUB_WORKFLOW" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --output "$RUNNER_TEMP/local-sdist-requirements.txt"
+          python -m pip install --disable-pip-version-check --no-deps --no-build-isolation --require-hashes -r "$RUNNER_TEMP/local-sdist-requirements.txt"
+          python -c "import agent_evals; print(agent_evals.__name__)"
+          agent-evals --help >/dev/null
+          python - <<'PY'
+          import json
+          import subprocess
+          from importlib.metadata import version
+
+          expected = version('qa-automation-ai-agent-evals')
+          doctor = json.loads(subprocess.check_output(['agent-evals', 'doctor'], text=True))
+          if doctor['version'] != expected:
+              raise SystemExit(f'doctor version mismatch: {doctor["version"]!r} != {expected!r}')
+          PY
+      - name: Upload exact tested package artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-artifacts-${{ github.run_id }}
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/artifact-manifest.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          overwrite: true
+
+  package-reverify:
+    name: Reverify retained package artifacts
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.11"
+      - name: Install exact hash-checked core profile
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes \
+            -r requirements/locks/core-py311.txt
+      - name: Download exact tested package artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-artifacts-${{ github.run_id }}
+          path: retained-dist
+      - name: Verify retained package manifest and digests
+        run: |
+          python .github/scripts/package_artifact_manifest.py verify \
+            --dist-dir retained-dist \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit-sha "$GITHUB_SHA" \
+            --workflow "$GITHUB_WORKFLOW" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Install retained wheel
+        run: |
+          python -m pip install --disable-pip-version-check --no-deps retained-dist/*.whl
+          python -c "import agent_evals; print(agent_evals.__name__)"
+          agent-evals --help >/dev/null
+          python - <<'PY'
+          import json
+          import subprocess
+          from importlib.metadata import version
+
+          expected = version('qa-automation-ai-agent-evals')
+          doctor = json.loads(subprocess.check_output(['agent-evals', 'doctor'], text=True))
+          if doctor['version'] != expected:
+              raise SystemExit(f'doctor version mismatch: {doctor["version"]!r} != {expected!r}')
+          PY
+      - name: Install retained source distribution
+        run: |
+          python -m pip uninstall -y qa-automation-ai-agent-evals
+          python .github/scripts/package_artifact_manifest.py locked-sdist \
+            --dist-dir retained-dist \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit-sha "$GITHUB_SHA" \
+            --workflow "$GITHUB_WORKFLOW" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --output "$RUNNER_TEMP/local-sdist-requirements.txt"
+          python -m pip install --disable-pip-version-check --no-deps --no-build-isolation --require-hashes -r "$RUNNER_TEMP/local-sdist-requirements.txt"
+          python -c "import agent_evals; print(agent_evals.__name__)"
+          agent-evals --help >/dev/null
+          python - <<'PY'
+          import json
+          import subprocess
+          from importlib.metadata import version
+
+          expected = version('qa-automation-ai-agent-evals')
+          doctor = json.loads(subprocess.check_output(['agent-evals', 'doctor'], text=True))
+          if doctor['version'] != expected:
+              raise SystemExit(f'doctor version mismatch: {doctor["version"]!r} != {expected!r}')
+          PY
+
+
+  package-reproduce:
+    name: Reproduce package artifacts independently
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout same package source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up independent build Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.11"
+      - name: Download retained reference artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-artifacts-${{ github.run_id }}
+          path: ${{ runner.temp }}/retained-dist
+      - name: Verify retained reference manifest
+        run: |
+          python .github/scripts/package_artifact_manifest.py verify \
+            --dist-dir "$RUNNER_TEMP/retained-dist" \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit-sha "$GITHUB_SHA" \
+            --workflow "$GITHUB_WORKFLOW" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Rebuild same source in fresh locked runner
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes \
+            -r requirements/locks/core-py311.txt
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$GITHUB_SHA")"
+          export SOURCE_DATE_EPOCH
+          [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]] || {
+            echo "::error::could not derive deterministic SOURCE_DATE_EPOCH from $GITHUB_SHA"
+            exit 1
+          }
+          export PYTHONHASHSEED=0
+          python -m build --no-isolation --outdir "$RUNNER_TEMP/reproduced-dist"
+      - name: Require exact byte-for-byte reproducibility
+        run: |
+          python .github/scripts/package_artifact_manifest.py compare \
+            --dist-dir "$RUNNER_TEMP/reproduced-dist" \
+            --reference-dir "$RUNNER_TEMP/retained-dist" \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit-sha "$GITHUB_SHA" \
+            --workflow "$GITHUB_WORKFLOW" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+
+
+  release-supply-chain:
+    name: Generate release SPDX SBOM and license evidence
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout same package source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.11"
+      - name: Install exact hash-checked core profile
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes \
+            -r requirements/locks/core-py311.txt
+      - name: Download retained package artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-artifacts-${{ github.run_id }}
+          path: retained-dist
+      - name: Verify retained package manifest
+        run: |
+          python .github/scripts/package_artifact_manifest.py verify \
+            --dist-dir retained-dist \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit-sha "$GITHUB_SHA" \
+            --workflow "$GITHUB_WORKFLOW" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Install retained wheel and exact runtime dependency closure
+        run: python -m pip install --disable-pip-version-check --no-deps retained-dist/*.whl
+      - name: Generate deterministic SPDX and license evidence
+        run: |
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$GITHUB_SHA")"
+          export SOURCE_DATE_EPOCH
+          [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]] || {
+            echo "::error::could not derive deterministic SOURCE_DATE_EPOCH from $GITHUB_SHA"
+            exit 1
+          }
+          python .github/scripts/release_supply_chain.py create \
+            --package-dir retained-dist \
+            --evidence-dir supply-chain \
+            --policy .github/dependency-license-policy.json \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit-sha "$GITHUB_SHA" \
+            --workflow "$GITHUB_WORKFLOW" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH"
+      - name: Verify generated SPDX and license evidence
+        run: |
+          python .github/scripts/release_supply_chain.py verify \
+            --package-dir retained-dist \
+            --evidence-dir supply-chain \
+            --policy .github/dependency-license-policy.json \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit-sha "$GITHUB_SHA" \
+            --workflow "$GITHUB_WORKFLOW" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Upload release supply-chain evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-supply-chain-${{ github.run_id }}
+          path: |
+            supply-chain/release-sbom.spdx.json
+            supply-chain/release-supply-chain-evidence.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          overwrite: true
+
+  release-supply-chain-reverify:
+    name: Reverify release supply-chain evidence
+    needs:
+      - package
+      - release-supply-chain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout exact evidence subject
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.11"
+      - name: Install exact hash-checked core profile
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes \
+            -r requirements/locks/core-py311.txt
+      - name: Download retained package artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-artifacts-${{ github.run_id }}
+          path: retained-dist
+      - name: Download retained supply-chain evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-supply-chain-${{ github.run_id }}
+          path: retained-supply-chain
+      - name: Verify retained package manifest
+        run: |
+          python .github/scripts/package_artifact_manifest.py verify \
+            --dist-dir retained-dist \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit-sha "$GITHUB_SHA" \
+            --workflow "$GITHUB_WORKFLOW" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Install retained wheel and independently resolve runtime closure
+        run: python -m pip install --disable-pip-version-check --no-deps retained-dist/*.whl
+      - name: Independently reverify SPDX, artifact binding, closure and license policy
+        run: |
+          python .github/scripts/release_supply_chain.py verify \
+            --package-dir retained-dist \
+            --evidence-dir retained-supply-chain \
+            --policy .github/dependency-license-policy.json \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit-sha "$GITHUB_SHA" \
+            --workflow "$GITHUB_WORKFLOW" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+
+
+  qualification-evidence:
+    name: Retain CI qualification evidence
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs:
+      - policy
+      - actions-security
+      - dependency-review
+      - quality
+      - compatibility
+      - mutation
+      - openai-adapter
+      - mcp-lab
+      - mcp-remote-auth
+      - mcp-oauth-flow
+      - package
+      - package-reverify
+      - package-reproduce
+      - release-supply-chain
+      - release-supply-chain-reverify
+      - ci-gate
+      - protected-gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout exact qualified subject
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.11"
+      - name: Create canonical CI qualification evidence
+        run: |
+          test "$GITHUB_WORKFLOW" = "ci"
+          python .github/scripts/ci_qualification_evidence.py create \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit-sha "$GITHUB_SHA" \
+            --ref "$GITHUB_REF" \
+            --workflow "CI" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --event "$GITHUB_EVENT_NAME" \
+            --job-result "policy=${{ needs.policy.result }}" \
+            --job-result "actions-security=${{ needs['actions-security'].result }}" \
+            --job-result "dependency-review=${{ needs['dependency-review'].result }}" \
+            --job-result "quality=${{ needs.quality.result }}" \
+            --job-result "compatibility=${{ needs.compatibility.result }}" \
+            --job-result "mutation=${{ needs.mutation.result }}" \
+            --job-result "openai-adapter=${{ needs['openai-adapter'].result }}" \
+            --job-result "mcp-lab=${{ needs['mcp-lab'].result }}" \
+            --job-result "mcp-remote-auth=${{ needs['mcp-remote-auth'].result }}" \
+            --job-result "mcp-oauth-flow=${{ needs['mcp-oauth-flow'].result }}" \
+            --job-result "package=${{ needs.package.result }}" \
+            --job-result "package-reverify=${{ needs['package-reverify'].result }}" \
+            --job-result "package-reproduce=${{ needs['package-reproduce'].result }}" \
+            --job-result "release-supply-chain=${{ needs['release-supply-chain'].result }}" \
+            --job-result "release-supply-chain-reverify=${{ needs['release-supply-chain-reverify'].result }}" \
+            --job-result "ci-gate=${{ needs.ci-gate.result }}" \
+            --job-result "protected-gate=${{ needs.protected-gate.result }}" \
+            --output qualification/ci-qualification-evidence.json
+      - name: Reverify canonical CI qualification evidence before retention
+        run: |
+          test "$GITHUB_WORKFLOW" = "ci"
+          python .github/scripts/ci_qualification_evidence.py verify \
+            --evidence qualification/ci-qualification-evidence.json \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit-sha "$GITHUB_SHA" \
+            --ref "$GITHUB_REF" \
+            --workflow "CI" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --event "$GITHUB_EVENT_NAME"
+      - name: Upload retained CI qualification evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-qualification-${{ github.run_id }}
+          path: qualification/ci-qualification-evidence.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          overwrite: true
+
+
+  release-statement:
+    name: Retain release compatibility statement
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs:
+      - package
+      - release-supply-chain-reverify
+      - qualification-evidence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - name: Checkout exact release-statement subject
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.11"
+      - name: Download retained package artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-artifacts-${{ github.run_id }}
+          path: retained-dist
+      - name: Download retained supply-chain evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-supply-chain-${{ github.run_id }}
+          path: retained-supply-chain
+      - name: Download retained CI qualification evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-qualification-${{ github.run_id }}
+          path: retained-qualification
+      - name: Create canonical release statement
+        run: |
+          test "$GITHUB_WORKFLOW" = "ci"
+          python .github/scripts/release_statement.py create \
+            --repo-root . \
+            --package-dir retained-dist \
+            --supply-chain-dir retained-supply-chain \
+            --qualification-dir retained-qualification \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit-sha "$GITHUB_SHA" \
+            --ref "$GITHUB_REF" \
+            --workflow "CI" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --output release-statement/release-statement.json
+      - name: Reverify canonical release statement before retention
+        run: |
+          test "$GITHUB_WORKFLOW" = "ci"
+          python .github/scripts/release_statement.py verify \
+            --statement release-statement/release-statement.json \
+            --repo-root . \
+            --package-dir retained-dist \
+            --supply-chain-dir retained-supply-chain \
+            --qualification-dir retained-qualification \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit-sha "$GITHUB_SHA" \
+            --ref "$GITHUB_REF" \
+            --workflow "CI" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Upload retained release statement
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-statement-${{ github.run_id }}
+          path: release-statement/release-statement.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          overwrite: true
+
+
+  release-provenance:
+    name: Attest retained release artifacts
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs:
+      - package
+      - package-reverify
+      - package-reproduce
+      - release-supply-chain-reverify
+      - qualification-evidence
+      - release-statement
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout exact trusted-main subject
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.11"
+      - name: Install exact hash-checked core profile
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes \
+            -r requirements/locks/core-py311.txt
+      - name: Download retained package artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-artifacts-${{ github.run_id }}
+          path: retained-dist
+      - name: Download retained supply-chain evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-supply-chain-${{ github.run_id }}
+          path: retained-supply-chain
+      - name: Download retained CI qualification evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-qualification-${{ github.run_id }}
+          path: retained-qualification
+      - name: Download retained release statement
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-statement-${{ github.run_id }}
+          path: retained-release-statement
+      - name: Reverify exact retained subjects before signing
+        run: |
+          test "$GITHUB_WORKFLOW" = "ci"
+          python .github/scripts/package_artifact_manifest.py verify \
+            --dist-dir retained-dist \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit-sha "$GITHUB_SHA" \
+            --workflow "$GITHUB_WORKFLOW" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+          python -m pip install --disable-pip-version-check --no-deps retained-dist/*.whl
+          python .github/scripts/release_supply_chain.py verify \
+            --package-dir retained-dist \
+            --evidence-dir retained-supply-chain \
+            --policy .github/dependency-license-policy.json \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit-sha "$GITHUB_SHA" \
+            --workflow "$GITHUB_WORKFLOW" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+          python .github/scripts/ci_qualification_evidence.py verify \
+            --evidence retained-qualification/ci-qualification-evidence.json \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit-sha "$GITHUB_SHA" \
+            --ref "$GITHUB_REF" \
+            --workflow "CI" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --event "$GITHUB_EVENT_NAME"
+          python .github/scripts/release_statement.py verify \
+            --statement retained-release-statement/release-statement.json \
+            --repo-root . \
+            --package-dir retained-dist \
+            --supply-chain-dir retained-supply-chain \
+            --qualification-dir retained-qualification \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit-sha "$GITHUB_SHA" \
+            --ref "$GITHUB_REF" \
+            --workflow "CI" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Generate keyless SLSA provenance
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            retained-dist/*.whl
+            retained-dist/*.tar.gz
+            retained-dist/artifact-manifest.json
+            retained-supply-chain/release-sbom.spdx.json
+            retained-supply-chain/release-supply-chain-evidence.json
+            retained-qualification/ci-qualification-evidence.json
+            retained-release-statement/release-statement.json
+      - name: Retain and cryptographically reverify Sigstore bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$BUNDLE_PATH"
+          test -f "$BUNDLE_PATH"
+          mkdir -p release-provenance/verification
+          cp "$BUNDLE_PATH" release-provenance/release-provenance.sigstore.json
+          subjects=(
+            retained-dist/*.whl
+            retained-dist/*.tar.gz
+            retained-dist/artifact-manifest.json
+            retained-supply-chain/release-sbom.spdx.json
+            retained-supply-chain/release-supply-chain-evidence.json
+            retained-qualification/ci-qualification-evidence.json
+            retained-release-statement/release-statement.json
+          )
+          test "${#subjects[@]}" -eq 7
+          for subject in "${subjects[@]}"; do
+            base="$(basename "$subject")"
+            gh attestation verify "$subject" \
+              --repo "$GITHUB_REPOSITORY" \
+              --bundle release-provenance/release-provenance.sigstore.json \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
+              --signer-digest "$GITHUB_SHA" \
+              --source-digest "$GITHUB_SHA" \
+              --source-ref "$GITHUB_REF" \
+              --predicate-type "https://slsa.dev/provenance/v1" \
+              --deny-self-hosted-runners \
+              --format json \
+              > "release-provenance/verification/${base}.json"
+          done
+          sha256sum \
+            retained-dist/*.whl \
+            retained-dist/*.tar.gz \
+            retained-dist/artifact-manifest.json \
+            retained-supply-chain/release-sbom.spdx.json \
+            retained-supply-chain/release-supply-chain-evidence.json \
+            retained-qualification/ci-qualification-evidence.json \
+            retained-release-statement/release-statement.json \
+            > release-provenance/subject-checksums.sha256
+          (
+            cd release-provenance
+            sha256sum release-provenance.sigstore.json > bundle-checksum.sha256
+          )
+      - name: Upload retained provenance evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-provenance-${{ github.run_id }}
+          path: |
+            release-provenance/release-provenance.sigstore.json
+            release-provenance/subject-checksums.sha256
+            release-provenance/bundle-checksum.sha256
+            release-provenance/verification/*.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          overwrite: true
+
+  ci-gate:
+    name: ci-gate
+    if: always()
+    needs:
+      - policy
+      - actions-security
+      - dependency-review
+      - quality
+      - compatibility
+      - mutation
+      - openai-adapter
+      - mcp-lab
+      - mcp-remote-auth
+      - mcp-oauth-flow
+      - package
+      - package-reverify
+      - package-reproduce
+      - release-supply-chain
+      - release-supply-chain-reverify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Evaluate required CI jobs
+        env:
+          POLICY: ${{ needs.policy.result }}
+          ACTIONS_SECURITY: ${{ needs['actions-security'].result }}
+          DEPENDENCY_REVIEW: ${{ needs['dependency-review'].result }}
+          DEPENDENCY_REVIEW_STATE: ${{ needs['dependency-review'].outputs.review_state }}
+          QUALITY: ${{ needs.quality.result }}
+          COMPATIBILITY: ${{ needs.compatibility.result }}
+          MUTATION: ${{ needs.mutation.result }}
+          OPENAI_ADAPTER: ${{ needs['openai-adapter'].result }}
+          MCP_LAB: ${{ needs['mcp-lab'].result }}
+          MCP_REMOTE_AUTH: ${{ needs['mcp-remote-auth'].result }}
+          MCP_OAUTH_FLOW: ${{ needs['mcp-oauth-flow'].result }}
+          PACKAGE: ${{ needs.package.result }}
+          PACKAGE_REVERIFY: ${{ needs['package-reverify'].result }}
+          PACKAGE_REPRODUCE: ${{ needs['package-reproduce'].result }}
+          RELEASE_SUPPLY_CHAIN: ${{ needs['release-supply-chain'].result }}
+          RELEASE_SUPPLY_CHAIN_REVERIFY: ${{ needs['release-supply-chain-reverify'].result }}
+        run: |
+          set -euo pipefail
+          for result in "$POLICY" "$ACTIONS_SECURITY" "$DEPENDENCY_REVIEW" "$QUALITY" "$COMPATIBILITY" "$MUTATION" "$OPENAI_ADAPTER" "$MCP_LAB" "$MCP_REMOTE_AUTH" "$MCP_OAUTH_FLOW" "$PACKAGE" "$PACKAGE_REVERIFY" "$PACKAGE_REPRODUCE" "$RELEASE_SUPPLY_CHAIN" "$RELEASE_SUPPLY_CHAIN_REVERIFY"; do
+            [[ "$result" == "success" ]] || { echo "required job result=$result"; exit 1; }
+          done
+          case "$DEPENDENCY_REVIEW_STATE" in
+            passed|not-applicable)
+              ;;
+            blocked-admin-prerequisite)
+              echo "::warning::dependency-review state=BLOCKED: native change-aware review was not performed; graph configuration, token authorization, or feature entitlement must be diagnosed (issue #440)."
+              ;;
+            *)
+              echo "::error::unrecognized dependency-review state=$DEPENDENCY_REVIEW_STATE"
+              exit 1
+              ;;
+          esac
+
+  protected-gate:
+    name: Package integrity
+    if: always()
+    needs:
+      - ci-gate
+    permissions:
+      actions: read
+      contents: read
+      checks: read
+      pull-requests: read
+      security-events: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Checkout protected-gate subject
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require aggregate CI success
+        env:
+          CI_GATE: ${{ needs.ci-gate.result }}
+        run: |
+          set -euo pipefail
+          [[ "$CI_GATE" == "success" ]] || {
+            echo "::error::aggregate ci-gate result=$CI_GATE"
+            exit 1
+          }
+      - name: Self-test exact-subject CodeQL bridge
+        run: python .github/scripts/verify_required_codeql.py --self-test
+      - name: Require exact-subject CodeQL success
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUBJECT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          SUBJECT_BRANCH: ${{ github.event.pull_request.head.ref || github.ref_name }}
+          TRIGGER_EVENT: ${{ github.event_name }}
+        run: |
+          # Exact-subject CodeQL can report a delayed workflow conclusion even after
+          # its scanner and publisher jobs have succeeded. Allow a bounded ~45-minute
+          # observation window (90 polls at 30 seconds) without accepting a substitute.
+          python .github/scripts/verify_required_codeql.py \
+            --subject-sha "$SUBJECT_SHA" \
+            --branch "$SUBJECT_BRANCH" \
+            --trigger-event "$TRIGGER_EVENT" \
+            --attempts 90 \
+            --delay-seconds 30
+      # Native Code Scanning is a different trust source than a green Actions
+      # CodeQL workflow. Require the trusted-main publisher's real exact-head
+      # app check and active-category analysis while this PR is STILL OPEN.
+      # Forks with no independently qualified publication remain BLOCKED.
+      - name: Self-test native PR-head CodeQL qualification
+        run: python .github/scripts/verify_native_pr_codeql.py --self-test
+      - name: Require authentic native CodeQL success on live PR head
+        if: github.event_name == 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUBJECT_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          python .github/scripts/verify_native_pr_codeql.py \
+            --subject-sha "$SUBJECT_SHA" \
+            --pr-number "$PR_NUMBER" \
+            --attempts 48 \
+            --delay-seconds 5
+      - name: Self-test exact-subject Security bridge
+        run: python .github/scripts/verify_required_codeql.py --self-test
+      - name: Require independent exact-subject Security workflow and job success
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUBJECT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          SUBJECT_BRANCH: ${{ github.event.pull_request.head.ref || github.ref_name }}
+          TRIGGER_EVENT: ${{ github.event_name }}
+        run: |
+          python .github/scripts/verify_required_codeql.py --workflow security \
+            --subject-sha "$SUBJECT_SHA" \
+            --branch "$SUBJECT_BRANCH" \
+            --trigger-event "$TRIGGER_EVENT" \
+            --attempts 90 \
+            --delay-seconds 10
+
+
       - name: Audit GitHub Actions with pinned zizmor
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:

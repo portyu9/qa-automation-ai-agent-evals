@@ -15,6 +15,7 @@ permissions:
 concurrency:
   group: dependency-lock-publisher-${{ github.event.workflow_run.head_branch || github.run_id }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   publish:
