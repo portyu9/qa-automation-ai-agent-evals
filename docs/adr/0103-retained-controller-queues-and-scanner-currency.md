@@ -1,6 +1,6 @@
 # ADR 0103: Retain queued control work without weakening scanner or lint authority
 
-- Status: Accepted
+**Status:** Accepted
 - Date: 2026-12-21
 
 ## Context
