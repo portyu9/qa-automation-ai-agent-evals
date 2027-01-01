@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 _PROTOCOL_VERSION = "2026-07-28"
+_OBSERVATION_SCHEMA = "agent-evals/mcp-remote-auth-observation/v2"
 _POLICY_SCHEMA: Literal["agent-evals/mcp-remote-auth-policy/v1"] = (
     "agent-evals/mcp-remote-auth-policy/v1"
 )
@@ -162,6 +163,8 @@ class MCPRemoteAuthProbeResult(BaseModel):
     wrong_resource_status: int
     insufficient_scope_status: int
     unauthorized_www_authenticate: str
+    # Older diagnostic results only recorded the missing-credentials challenge.
+    invalid_token_www_authenticate: str | None = None
     forbidden_www_authenticate: str
     metadata_resource: str
     metadata_authorization_servers: tuple[str, ...]
@@ -243,10 +246,13 @@ class MCPRemoteAuthLab:
         port = int(listener.getsockname()[1])
         resource_url = f"http://127.0.0.1:{port}{self._policy.resource_path}"
         verifier, tokens = _build_verifier(self._policy, resource_url)
-        auth_settings = AuthSettings(
-            issuer_url=self._policy.issuer_url,
-            resource_server_url=resource_url,
-            required_scopes=list(self._policy.required_scopes),
+        auth_settings = AuthSettings.model_validate(
+            dict(
+                issuer_url=self._policy.issuer_url,
+                resource_server_url=resource_url,
+                validate_token_resource=True,
+                required_scopes=list(self._policy.required_scopes),
+            )
         )
         resource_server_url = auth_settings.resource_server_url
         if resource_server_url is None:  # pragma: no cover - required by policy construction
@@ -319,10 +325,12 @@ class MCPRemoteAuthLab:
         )
 
         observation: dict[str, Any] = {
+            "schema_version": _OBSERVATION_SCHEMA,
             "expired_token_status": expired.status_code,
             "forbidden_www_authenticate": insufficient.headers.get("www-authenticate", ""),
             "insufficient_scope_status": insufficient.status_code,
             "invalid_token_status": invalid.status_code,
+            "invalid_token_www_authenticate": invalid.headers.get("www-authenticate", ""),
             "metadata_authorization_servers": metadata_authorization_servers,
             "metadata_resource": metadata_resource,
             "metadata_scopes_supported": metadata_scopes_supported,
@@ -336,13 +344,11 @@ class MCPRemoteAuthLab:
             "wrong_issuer_status": wrong_issuer.status_code,
             "wrong_resource_status": wrong_resource.status_code,
         }
-        observation_json = _canonical_json(observation)
         receipt = self._receipt_for_observation(
             protocol_version=protocol_version,
             resource_url=resource_url,
             metadata_url=metadata_url,
             observation=observation,
-            observation_json=observation_json,
         )
         return MCPRemoteAuthProbeResult(
             policy_identity=self._policy.identity,
@@ -356,6 +362,7 @@ class MCPRemoteAuthLab:
             wrong_resource_status=wrong_resource.status_code,
             insufficient_scope_status=insufficient.status_code,
             unauthorized_www_authenticate=missing.headers.get("www-authenticate", ""),
+            invalid_token_www_authenticate=invalid.headers.get("www-authenticate", ""),
             forbidden_www_authenticate=insufficient.headers.get("www-authenticate", ""),
             metadata_resource=metadata_resource,
             metadata_authorization_servers=metadata_authorization_servers,
@@ -372,9 +379,11 @@ class MCPRemoteAuthLab:
         resource_url: str,
         metadata_url: str,
         observation: Mapping[str, Any],
-        observation_json: str,
     ) -> MCPRemoteAuthReceipt | None:
-        if protocol_version != _PROTOCOL_VERSION:
+        if (
+            protocol_version != _PROTOCOL_VERSION
+            or observation.get("schema_version") != _OBSERVATION_SCHEMA
+        ):
             return None
         if any(
             observation[key] != 401
@@ -399,22 +408,29 @@ class MCPRemoteAuthLab:
             return None
         if observation["valid_call_text"] != ("authorized:hello",):
             return None
-        unauthorized = str(observation["unauthorized_www_authenticate"])
-        forbidden = str(observation["forbidden_www_authenticate"])
-        if (
-            'error="invalid_token"' not in unauthorized
-            or f'resource_metadata="{metadata_url}"' not in unauthorized
+        # RFC 6750 §3.1 permits discovery without an error when no token was sent.
+        # Only the deliberately invalid bearer request can prove invalid_token.
+        for key, required_error in (
+            ("unauthorized_www_authenticate", None),
+            ("invalid_token_www_authenticate", "invalid_token"),
+            ("forbidden_www_authenticate", "insufficient_scope"),
         ):
-            return None
-        if (
-            'error="insufficient_scope"' not in forbidden
-            or f'resource_metadata="{metadata_url}"' not in forbidden
-        ):
-            return None
+            challenge = observation.get(key)
+            if not isinstance(challenge, str) or not challenge.startswith("Bearer "):
+                return None
+            parameters = challenge.removeprefix("Bearer ").split(", ")
+            if f'resource_metadata="{metadata_url}"' not in parameters:
+                return None
+            errors = [param for param in parameters if param.startswith("error=")]
+            if required_error is None:
+                if errors and errors != ['error="invalid_token"']:
+                    return None
+            elif errors != [f'error="{required_error}"']:
+                return None
         return MCPRemoteAuthReceipt.create(
             policy=self._policy,
             protocol_version=protocol_version,
-            observation_json=observation_json,
+            observation_json=_canonical_json(observation),
         )
 
 
