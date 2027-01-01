@@ -108,18 +108,52 @@ def select_codeql_runs(
     return sorted(candidates, key=lambda row: row["id"])
 
 
-def fetch_runs(repository: str, subject_sha: str, token: str) -> list[dict[str, Any]]:
+def fetch_runs(
+    repository: str, subject_sha: str, token: str, *, event: str
+) -> list[dict[str, Any]]:
+    """Read one complete event partition, including peers on later pages."""
     if REPOSITORY.fullmatch(repository) is None:
         raise GateError("repository must be in owner/name form")
     subject_sha = require_sha(subject_sha)
     if not token:
         raise GateError("GITHUB_TOKEN is required to read exact-subject workflow evidence")
 
-    encoded_sha = urllib.parse.quote(subject_sha, safe="")
-    url = (
-        f"https://api.github.com/repos/{repository}/actions/runs"
-        f"?head_sha={encoded_sha}&per_page=100"
+    if event not in {"push", "pull_request", "workflow_dispatch"}:
+        raise GateError("unsupported evidence event")
+    rows: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    total: int | None = None
+    # GitHub limits filtered searches to 1,000 results. Never accept a prefix.
+    for page in range(1, 11):
+        count, batch = _fetch_run_page(repository, subject_sha, token, event, page)
+        if total is None:
+            total = count
+        if count != total or len(batch) != min(100, total - len(rows)):
+            raise GateError("GitHub Actions API workflow_runs response is truncated or invalid")
+        for row in batch:
+            run_id = row.get("id")
+            if (
+                type(run_id) is not int
+                or run_id < 1
+                or run_id in seen
+                or row.get("head_sha") != subject_sha
+                or row.get("event") != event
+            ):
+                raise GateError("duplicate or mismatched workflow run in evidence page")
+            seen.add(run_id)
+        rows.extend(batch)
+        if len(rows) == total:
+            return rows
+    raise GateError("GitHub Actions API workflow_runs response exceeds pagination limit")
+
+
+def _fetch_run_page(
+    repository: str, subject_sha: str, token: str, event: str, page: int
+) -> tuple[int, list[dict[str, Any]]]:
+    query = urllib.parse.urlencode(
+        {"head_sha": subject_sha, "event": event, "per_page": 100, "page": page}
     )
+    url = f"https://api.github.com/repos/{repository}/actions/runs?{query}"
     request = urllib.request.Request(
         url,
         headers={
@@ -147,9 +181,9 @@ def fetch_runs(repository: str, subject_sha: str, token: str) -> list[dict[str, 
     count = payload.get("total_count")
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise GateError("GitHub Actions API workflow_runs must be an object list")
-    if not isinstance(count, int) or isinstance(count, bool) or count != len(rows):
+    if type(count) is not int or not 0 <= count <= 1000:
         raise GateError("GitHub Actions API workflow_runs response is truncated or invalid")
-    return rows
+    return count, rows
 
 
 def wait_for_success(
@@ -172,7 +206,13 @@ def wait_for_success(
     last_transient: TransientApiError | None = None
     for attempt in range(1, attempts + 1):
         try:
-            rows = fetch_runs(repository, subject_sha, token)
+            # A quiet main accumulates scheduled and controller runs indefinitely.
+            # Query every eligible event and qualify all peers together.
+            rows = [
+                row
+                for event in sorted(allowed_events(trigger_event))
+                for row in fetch_runs(repository, subject_sha, token, event=event)
+            ]
             last_transient = None
         except TransientApiError as exc:
             last_transient = exc
